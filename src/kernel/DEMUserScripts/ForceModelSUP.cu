@@ -7,6 +7,9 @@
 // VERSION_250701：修改JKR模型为更简单的计算
 // VERSION_250825：力的缩放指数可调节
 // VERSION_250826: 修改了滚动阻力和切向力的计算公式
+// VERSION_260914: 接触力矩缩放修正 l³→l²（力臂伪力法 + 滚动阻力等效力 ω×1/l）
+//   原 commit af21b39（远端 playground）随 2026-09-16 系统重装损失，本文件为
+//   2026-09-17 依 L2_WORK_RECORD_AND_LOSS_INVENTORY_20260916.md §2 于本地 Z 盘重应用。
 
 //==========================================================================================================
 // 获取缩放因子
@@ -291,13 +294,22 @@ if (overlap_s > 0) {
                 // 负号通过系数实现
                 float coeff = -Crr_cnt * length(F_normal_o_vec) / omega_rel_mag_o;
                 
-                torque_only_force = make_float3(           // ← 修改：直接缩放赋值给torque_only_force
-                    omega_rel_o.x * coeff * l_force,       // ← 修改：直接乘以l_force
-                    omega_rel_o.y * coeff * l_force,       // ← 修改：直接乘以l_force
-                    omega_rel_o.z * coeff * l_force        // ← 修改：直接乘以l_force
+                // l³→l² 修复（260914）：方向量改用 s 系相对角速度（ω_o/l），
+                // 保持 ×l_force 后净缩放为 l —— 引擎力矩路径 r_s×tof = (l·r_o)×(l·F_toF_o) = l²·M_o
+                torque_only_force = make_float3(
+                    (omega_rel_o.x / l) * coeff * l_force,
+                    (omega_rel_o.y / l) * coeff * l_force,
+                    (omega_rel_o.z / l) * coeff * l_force
                 );
             }
         }
+
+        // l³→l² 修复（260914）：力臂伪力法。引擎力矩汇总用 s 系实际力臂 r_s，力分量给出
+        // r_s×F_s = (l·r_o)×(l²·F_o) = l³·M_o，超出 SUP 口径（式 25：M_s = l²·M_o）一个 l 因子。
+        // 对纯扭矩通道 torque_only_force 追加 (1/l−1)·force 伪力，使通道总和为 force/l + tof：
+        //   r_s×(force/l) = l²·M_o^F；平动 force 逐位不变（torque_only_force 不进入平动路径）。
+        // l=1 时此项恒为零；Crr=0 时本项仍生效（l³ 修正不依赖滚动阻力通道）。
+        torque_only_force += (1.0f / l - 1.0f) * force;
 
         // ========================================================================
         // SUP 步骤 3：将力缩放回缩放后的系统  // ← 修改：注释掉整个步骤3
