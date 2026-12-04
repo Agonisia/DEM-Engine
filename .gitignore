@@ -39,3 +39,6 @@ backup/
 *.txt
 *.png
 *.csv.gz
+
+# evidence packages (large binaries, never commit)
+*.tar.gz

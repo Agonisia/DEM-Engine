@@ -26,7 +26,7 @@ int main() {
     // =========================================================================
     
     // === SUP模型核心参数（集中管理） ===
-    const float my_scale_factor = 1.0f;                    // SUP缩放因子
+    const float my_scale_factor = 4.0f;                    // SUP缩放因子
     const float scale_force_index = 2.0f;                  // 力的缩放指数
     const int base_particle_count = 1600000;               // 基准粒子数量设定（缩放因子为1时）
     const float base_particle_mass = 0.0458f;              // 基准粒子质量设定：0.0458kg

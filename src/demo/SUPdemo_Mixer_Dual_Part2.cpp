@@ -322,7 +322,7 @@ int main() {
                 << "SmallParticles,LargeParticles" << std::endl;
     
     // 用于存储时序数据
-    std::vector<float> time_history;
+    std::vector<double> time_history;
     std::vector<float> KE_history;
     std::vector<float> max_v_history;
     std::vector<float> mixer_torque_history;
@@ -345,13 +345,15 @@ int main() {
     unsigned int frame_steps = (unsigned int)(time_per_frame / step_size);
     unsigned int curr_step = 0;
     unsigned int frame_count = 0;
-    float current_time = 0.0f;
+    double current_time = DEMSim.GetSimTime();
     
     std::chrono::high_resolution_clock::time_point start = std::chrono::high_resolution_clock::now();
     
     while (current_time < simulation_time) {
         // 执行一步仿真
         DEMSim.DoDynamics(step_size);
+        // Timestamp the completed state with the solver clock, including the initial step.
+        current_time = DEMSim.GetSimTime();
         
         // 每帧输出
         if (curr_step % frame_steps == 0) {
@@ -384,8 +386,8 @@ int main() {
             mixer_torque_history.push_back(mixer_torque);
             
             // 写入CSV文件（实时写入）
-            energy_file << std::fixed << std::setprecision(6)
-                       << current_time << "," 
+            energy_file << std::fixed << std::setprecision(17)
+                       << current_time << "," << std::setprecision(6) 
                        << frame_count << "," 
                        << KE << "," 
                        << max_v << "," 
@@ -428,7 +430,6 @@ int main() {
         }
         
         curr_step++;
-        current_time += step_size;
     }
     
     // 关闭数据文件
