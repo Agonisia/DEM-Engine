@@ -62,3 +62,17 @@ _codeql*
 *.tmp
 *.log
 *.diff
+
+# SUP fork (Agonisia/DEM-Engine sup3): local simulation output and archives
+results/
+DEM-Data/
+/backup/
+*.csv.gz
+*.tar.gz
+analysis/**/*.png
+analysis/**/*.txt
+analysis/**/*.csv
+.vs/
+*.pdb
+*.lib
+*.vcxproj.user
