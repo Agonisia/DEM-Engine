@@ -22,7 +22,8 @@ L2_WORK_RECORD_AND_LOSS_INVENTORY_20260916.md）：
   * 补丁-编译-存档-还原 串行进行（源码零残留），二进制按组合存档后 GPU 阶段不再碰源码
   * 看门狗：输出帧数停滞 --stall-minutes 判死锁，击杀并标记 failed(stall)
   * 前置校验：ForceModelSUP.cu 哈希必须是预期版本，否则拒绝开跑
-    （genesis/DEME 2.1：l² 修复版 8bd3068c99d8；sup3/DEME 3.2：直接力矩接口移植版 5c8d1ecc74bf）
+    （genesis/DEME 2.1：l² 修复版 8bd3068c99d8；sup3/DEME 3.2：直接力矩接口移植版 5c8d1ecc74bf，
+     其后按论文修正为 SJKR-F/去截断/CDT 直接力矩的 VERSION_261205 6aafa268e7db）
   * 硬编码路径修正：Part2 源内 /home/huyuze/DEM-Engine 一律补丁为本仓库绝对路径
 
 用法（目标机，非本机）：
@@ -52,8 +53,10 @@ MANIFEST = ROOT / "manifest.csv"
 LOGDIR = REPO / "mixer_logs" / "f2"
 
 # ForceModelSUP.cu 预期版本。genesis（DEME 2.1）为 l² 修复版 "8bd3068c99d8"（36dcf8b 后）；
-# sup3（DEME 3.2）为同一物理模型改用 A/B_only_torque 接口的移植版。改动力模型后须同步更新此值。
-EXPECTED_MODEL_SHA12 = "5c8d1ecc74bf"
+# sup3（DEME 3.2）先为同一物理模型改用 A/B_only_torque 接口的移植版 "5c8d1ecc74bf"，
+# 2026-12-05 起为 VERSION_261205（SJKR-F、去 0.1R 截断、D4/D5、CDT 滚阻直接力矩）。
+# 改动力模型后须同步更新此值。
+EXPECTED_MODEL_SHA12 = "6aafa268e7db"
 
 # 三类型注册表：源文件、输入目录/文件前缀、Part1 输出目录 glob、Part1 输出文件前缀
 TYPES = {

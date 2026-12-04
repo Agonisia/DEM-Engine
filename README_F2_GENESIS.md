@@ -1,6 +1,8 @@
 > **sup3 分支注记（2026-12-04）**：本文记录的是 genesis 分支（DEME 2.1）上的 F2 批次。
 > sup3 已改为基于上游 DEME 3.2.0，ForceModelSUP.cu 按 3.2 的 `A/B_only_torque` 接口移植，
 > sha12 由 `8bd3068c99d8` 变为 `5c8d1ecc74bf`（`analysis/sta_mixer_f2_batch.py` 已同步）。
+> 2026-12-05 起 sup3 的 ForceModelSUP.cu 为 VERSION_261205（SJKR-F、去 0.1R 截断、按论文修正切向/滚阻），
+> sha12 为 `6aafa268e7db`，物理结果与 genesis 不再可比；单接触验证见 `src/demo/SUPtest_SingleContact.cpp` + `analysis/sup_singlecontact_check.py`。
 > 下文的分支布局和部署命令仍是 genesis 时期的；sup3 的数值回归完成前，F2 正式结果仍以 genesis 为准。
 
 # F2 批次就绪包（genesis 分支）

@@ -1,5 +1,6 @@
 // 基于 FullHertzianForceModel.cu 修改，使用SUP模型 + CDT滚动阻力 + 论文切向力模型
 // 参考文献：Hu et al., Powder Technology 438 (2024)
+//           Coetzee, Simplified JKR (SJKR) Contact Model - Implementation in PFC, Stellenbosch Univ. (2020) §6.5
 
 // VERSION_250603: 移除了内部时间步缩放
 // VERSION_250604: 添加了JKR粘附力模型
@@ -17,6 +18,17 @@
 //     新：A_only_torque = cross(R_A·locCPA, sup_tof)，B_only_torque = cross(R_B·locCPB, -sup_tof)
 //   两者在数学上相同（旋转保持叉积），只差浮点舍入；平动力 force 与 genesis 逐式一致。
 //   物理公式（含滚阻方向）未做任何修改，便于与 tag sup-2.1-final-20261204 做数值回归。
+// VERSION_261205: 按论文修正物理（用户 2026-12-05 裁决），与 VERSION_261204 不再逐位可比：
+//   - 法向律由 f32 Cardano 全 JKR 改回 SJKR-F（Coetzee 式48，a² = R*δ），闭式无求根；γ=0 时即 Hertz。
+//     同时删除 “F<0 且 δ<1e-8 → 0” 的钳位（会削掉刚接触时的黏附段）。
+//   - 删除 overlap ≤ 0.1·min(R_A,R_B) 的截断（8e0f54ca 引入，非论文内容）。
+//   - 法向阻尼刚度与切向刚度用 √(R*δ)：Sn = 2E*√(R*δ)，kt = 8G*√(R*δ)（Hu 2024 式5/10，Coetzee 式57）。
+//   - 切向 Coulomb 上限 μ·|F_n + 2F_po|，F_n 为不含阻尼的 SJKR-F 力（Hu 2024 式14，Coetzee 式58）。
+//   - 滚阻改为直接力矩（Hu 2024 式21 CDT）：M_O = −μ_r·r*_O·|F_n + 2F_po|·ω̂_rel，ω_rel = ω_A − ω_B
+//     先各自转到全局系再相减；M_S = ℓ²·M_O（式25）；A_only_torque += M_S，B_only_torque −= M_S。
+//     不再经伪力 r×F 施加。
+//   - 保留 l³→l² 力臂修正 (1/ℓ − 1)·force（VERSION_260914）。
+//   - ℓ 仍只取 A 侧（跨级 ℓ_pair 规则待定）。
 
 //==========================================================================================================
 // 获取缩放因子
@@ -27,12 +39,8 @@ if (l < 1e-5f) {
     l = 1.0f;
 }
 
+// VERSION_261205：不再截断重叠量（原 overlap ≤ 0.1·min(R_A,R_B)）
 float overlap_s = overlapDepth;
-// 限制重叠量不超过粒子半径的十分之一
-float max_overlap_A = ARadius * 0.1f;
-float max_overlap_B = BRadius * 0.1f;
-float max_overlap = fminf(max_overlap_A, max_overlap_B);
-overlap_s = fminf(overlap_s, max_overlap);
 
 if (overlap_s > 0) {
     // ========================================================================
@@ -125,18 +133,17 @@ if (overlap_s > 0) {
             R_star_o = (R_o_A * R_o_B) / (R_o_A + R_o_B);
         }
 
-        float sqrt_Rd_o = sqrtf(overlap_o * R_star_o);
+        float sqrt_Rd_o = sqrtf(overlap_o * R_star_o);  // SJKR-F 接触半径 a = √(R*δ)
         const float loge_o = (CoR_cnt < DEME_TINY_FLOAT) ? logf(DEME_TINY_FLOAT) : logf(CoR_cnt);
         float beta_o = loge_o / sqrtf(loge_o * loge_o + deme::PI_SQUARED);
 
         // 初始化力
         float3 F_normal_o_vec = make_float3(0.f, 0.f, 0.f);
-        float3 F_tangential_o_vec = make_float3(0.f, 0.f, 0.f);
-        // 只产生力矩的伪力（全局系，s 系量纲），末尾换算为 A/B_only_torque
+        // 只产生力矩的伪力（全局系，s 系量纲），末尾换算为 A/B_only_torque；
+        // VERSION_261205 起只承载 l³→l² 力臂修正，滚阻不再走这里
         float3 sup_tof = make_float3(0.f, 0.f, 0.f);
-        // float3 tof_o = make_float3(0.f, 0.f, 0.f);  // ← 修改：注释掉，不再需要
         
-        // 提前计算力的缩放因子  // ← 新增：提前计算
+        // 提前计算力的缩放因子
         float l_force = powf(l, (float)index);
 
         // ========================================================================
@@ -148,106 +155,31 @@ if (overlap_s > 0) {
         const float projection_o = dot(velB2A_o, B2A);
         float3 vrel_tan_o = velB2A_o - projection_o * B2A;
 
-        //===========================修改1：修正时间步缩放===========================
-        //float ts_o = ts;  // 修正：不使用时间步缩放ts_o
-        //===========================修改结束===========================
-
-        // 计算JKR接触半径
-        float a_jkr = sqrt_Rd_o;  // 默认值（纯Hertz接触半径）
+        // ============ SJKR-F 法向力（Coetzee 2020 式48，Del Cid 2015）============
+        // F = 4/3·E*·√R*·δ^1.5 − √(16πγE*)·(R*δ)^0.75 = 4/3·E*·a³/R* − 4·√(πγE*·a³)，a = √(R*δ)
+        // 最小值 −F_po，F_po = 3πγR*（与弹性参数无关）；γ=0 时即 Hertz。
+        const float a3_o = sqrt_Rd_o * sqrt_Rd_o * sqrt_Rd_o;
+        const float F_hertz_o = (4.0f / 3.0f) * E_cnt * a3_o / R_star_o;
+        float F_adh_o = 0.0f;
+        float F_po_o = 0.0f;
         if (gamma_surf > 0.0f) {
-            // ===========================内联Cardano方法===========================
-            // 无分支Cardano公式计算JKR接触半径（接近LIGGGHTS版本）
-            float sqrt_Rd = sqrtf(R_star_o * overlap_o);
-            
-            // LIGGGHTS的精确公式参数
-            float reff = R_star_o;
-            float deltan = overlap_o;
-            float se = gamma_surf;
-            float Yeff = E_cnt;
-            
-            float c0 = reff * reff * deltan * deltan;
-            float c1 = -4.0f * deme::PI * se * reff * reff / (Yeff + 1e-10f);
-            float c2 = -2.0f * reff * deltan;
-            
-            float P = -c2*c2/12.0f - c0;
-            float Q = -c2*c2*c2/108.0f + c0*c2/3.0f - c1*c1/8.0f;
-            
-            // 使用fmaxf避免负值（类似LIGGGHTS的abs）
-            float discriminant = Q*Q/4.0f + P*P*P/27.0f;
-            discriminant = fmaxf(discriminant, 0.0f);
-            
-            float Uterm2 = sqrtf(discriminant);
-            
-            // 立方根的无分支处理
-            float arg = -Q/2.0f + Uterm2;
-            float sign_arg = (arg >= 0.0f) ? 1.0f : -1.0f;
-            float U = sign_arg * powf(fabsf(arg) + 1e-30f, 0.333333f);
-            
-            // 无分支版本的s计算
-            float P_nonzero = (fabsf(P) > 1e-10f) ? 1.0f : 0.0f;
-            float s_with_P = -5.0f*c2/6.0f + U - P/(3.0f*U + 1e-30f);
-            float sign_Q = (Q >= 0.0f) ? 1.0f : -1.0f;
-            float s_without_P = -5.0f*c2/6.0f - sign_Q * powf(fabsf(Q) + 1e-30f, 0.333333f);
-            float s = P_nonzero * s_with_P + (1.0f - P_nonzero) * s_without_P;
-            
-            // 继续LIGGGHTS算法
-            float w_arg = c2 + 2.0f*s;
-            w_arg = fmaxf(w_arg, 0.0f);
-            float w = sqrtf(w_arg);
-            
-            float lambda = c1/(2.0f*w + 1e-30f);
-            
-            float aterm1 = w*w - 4.0f*(c2 + s + lambda);
-            aterm1 = fmaxf(aterm1, 0.0f);
-            float aterm2 = sqrtf(aterm1);
-            
-            float a = 0.5f * (w + aterm2);
-            
-            a_jkr = fmaxf(a, sqrt_Rd);
-            // ===========================内联结束===========================
+            F_adh_o = 4.0f * sqrtf(deme::PI * gamma_surf * E_cnt * a3_o);
+            F_po_o = 3.0f * deme::PI * gamma_surf * R_star_o;
         }
-        
-        // 基于JKR接触半径计算力
-        float F_repulsion = 0.0f;
-        float F_sJKR = 0.0f;
-        float F_normal_mag = 0.0f;
-        
-        if (a_jkr > 0.0f) {
-            float a3_jkr = a_jkr * a_jkr * a_jkr;
-            
-            // Repulsion力（基于JKR接触半径）
-            F_repulsion = (4.0f/3.0f) * E_cnt * a3_jkr / R_star_o;
-            
-            // JKR粘附力（吸引，负值）
-            if (gamma_surf > 0.0f) {
-                F_sJKR = -4.0f * sqrtf(deme::PI * gamma_surf * E_cnt * a3_jkr);
-            }
-            
-            // 总接触力
-            F_normal_mag = F_repulsion + F_sJKR;
-            
-            // 防止非物理的过度吸引力（可选的截断处理）
-            if (F_normal_mag < 0.0f && overlap_o < 1e-8f) {
-                F_normal_mag = 0.0f;
-            }
-        }
-        
-        // 法向阻尼（基于JKR接触半径）
-        const float Sn_o = 2.0f * E_cnt * a_jkr;
-        const float k_n_o = deme::TWO_OVER_THREE * Sn_o;
+        const float F_normal_mag = F_hertz_o - F_adh_o;  // 弹性 + 黏附，不含阻尼，可为负
+
+        // 有效法向载荷：|F_n + 2F_po|，不含阻尼（Hu 2024 式14；Coetzee 式58/62）
+        const float F_N_eff_o = fabsf(F_normal_mag + 2.0f * F_po_o);
+
+        // 法向阻尼：Tsuji 形式，刚度 Sn = 2E*√(R*δ)（Hu 2024 式10）
+        const float Sn_o = 2.0f * E_cnt * sqrt_Rd_o;
         const float gamma_n_o = deme::TWO_TIMES_SQRT_FIVE_OVER_SIX * beta_o * sqrtf(Sn_o * mass_eff_o);
         
         F_normal_o_vec = (F_normal_mag + gamma_n_o * projection_o) * B2A;
-        force += F_normal_o_vec * l_force;  // ← 修改：立即累加到force
-        
-        if (overlap_o <= 0.0f) {
-            F_normal_o_vec = make_float3(0.0f, 0.0f, 0.0f);
-            delta_tan_o = make_float3(0.0f, 0.0f, 0.0f);
-            delta_time_o = 0.0f;
-        }
+        force += F_normal_o_vec * l_force;
 
         // ============ 切向力计算（使用论文中的修正Cundall-Strack模型）============
-        if (mu_cnt > 0.0f && length(F_normal_o_vec) > DEME_TINY_FLOAT) {
+        if (mu_cnt > 0.0f && sqrt_Rd_o > 0.0f) {
             // 更新切向位移历史（论文方程11中的积分）
             delta_tan_o += (ts * vrel_tan_o)/l;
             
@@ -255,8 +187,8 @@ if (overlap_s > 0) {
             const float disp_proj_o = dot(delta_tan_o, B2A);
             delta_tan_o -= disp_proj_o * B2A;
             
-            // 切向刚度基于JKR接触半径
-            const float kt_o = 8.0f * G_cnt * a_jkr;
+            // 切向刚度 kt = 8G*√(R*δ)（Hu 2024 式5；Coetzee 式57）
+            const float kt_o = 8.0f * G_cnt * sqrt_Rd_o;
             
             const float gt_o = -deme::TWO_TIMES_SQRT_FIVE_OVER_SIX * beta_o * sqrtf(mass_eff_o * kt_o);
             
@@ -265,16 +197,8 @@ if (overlap_s > 0) {
             const float ft_o = length(tangent_force_o);
             
             if (ft_o > DEME_TINY_FLOAT) {
-                // ===== 添加JKR摩擦增强 =====
-                // 计算JKR粘附对摩擦的贡献
-                float Fc_o = 0.0f;
-                if (gamma_surf > 0.0f) {
-                    Fc_o = 3.0f * deme::PI * gamma_surf * R_star_o;
-                }
-                
-                // 库仑摩擦限制（包含JKR增强）
-                const float ft_max_o = (length(F_normal_o_vec) + 2.0f * Fc_o) * mu_cnt;
-                // ===== 结束JKR修改 =====
+                // 库仑摩擦上限 μ·|F_n + 2F_po|，不含阻尼（Hu 2024 式5/14；Coetzee 式58）
+                const float ft_max_o = F_N_eff_o * mu_cnt;
                 
                 if (ft_o > ft_max_o) {
                     // 达到滑动状态，调整切向力和位移
@@ -286,30 +210,26 @@ if (overlap_s > 0) {
                 tangent_force_o = make_float3(0.f, 0.f, 0.f);
             }
             
-            F_tangential_o_vec = tangent_force_o;
-            force += tangent_force_o * l_force;  // ← 修改：立即累加到force
+            force += tangent_force_o * l_force;
             delta_time_o += ts;
         }
 
-        // ============ CDT滚动阻力模型（论文方程21）============
-        if (Crr_cnt > 0.0f && length(F_normal_o_vec) > DEME_TINY_FLOAT) {
-            // 计算相对角速度
-            const float3 omega_rel_o = ARotVel_o - BRotVel_o;
+        // ============ CDT 滚动阻力（Hu 2024 式21），全局系直接力矩 ============
+        // M_O = −μ_r·r*_O·F_N·ω̂_rel，ω_rel = ω_A − ω_B（原尺度、全局系）；M_S = ℓ²·M_O（式25）
+        // 约定同上游 FullHertzianForceModel：A_only_torque += M，B_only_torque −= M
+        if (Crr_cnt > 0.0f) {
+            float3 omegaA_o_g = ARotVel_o;  // owner 局部系 → 全局系
+            float3 omegaB_o_g = BRotVel_o;
+            applyOriQToVector3(omegaA_o_g, AOriQ);
+            applyOriQToVector3(omegaB_o_g, BOriQ);
+            const float3 omega_rel_o = omegaA_o_g - omegaB_o_g;
             const float omega_rel_mag_o = length(omega_rel_o);
             
             if (omega_rel_mag_o > DEME_TINY_FLOAT) {
-                // CDT模型：直接计算等效力
-                // tof = -(ω_rel/|ω_rel|) * μ_r * F_N
-                // 负号通过系数实现
-                float coeff = -Crr_cnt * length(F_normal_o_vec) / omega_rel_mag_o;
-                
-                // l³→l² 修复（260914）：方向量改用 s 系相对角速度（ω_o/l），
-                // 保持 ×l_force 后净缩放为 l —— 引擎力矩路径 r_s×tof = (l·r_o)×(l·F_toF_o) = l²·M_o
-                sup_tof = make_float3(
-                    (omega_rel_o.x / l) * coeff * l_force,
-                    (omega_rel_o.y / l) * coeff * l_force,
-                    (omega_rel_o.z / l) * coeff * l_force
-                );
+                const float3 M_roll_s =
+                    (-Crr_cnt * R_star_o * F_N_eff_o * l_force / omega_rel_mag_o) * omega_rel_o;
+                A_only_torque += M_roll_s;
+                B_only_torque -= M_roll_s;
             }
         }
 
@@ -317,7 +237,7 @@ if (overlap_s > 0) {
         // r_s×F_s = (l·r_o)×(l²·F_o) = l³·M_o，超出 SUP 口径（式 25：M_s = l²·M_o）一个 l 因子。
         // 对纯扭矩通道 tof 追加 (1/l−1)·force 伪力，使通道总和为 force/l + tof：
         //   r_s×(force/l) = l²·M_o^F；平动 force 逐位不变（tof 不进入平动路径）。
-        // l=1 时此项恒为零；Crr=0 时本项仍生效（l³ 修正不依赖滚动阻力通道）。
+        // l=1 时此项恒为零。
         sup_tof += (1.0f / l - 1.0f) * force;
 
         // DEME 3.2：把伪力 sup_tof 换算成全局系直接力矩（见文件头 VERSION_261204）
@@ -329,15 +249,6 @@ if (overlap_s > 0) {
             A_only_torque += cross(armA, sup_tof);
             B_only_torque += cross(armB, -sup_tof);
         }
-
-        // ========================================================================
-        // SUP 步骤 3：将力缩放回缩放后的系统  // ← 修改：注释掉整个步骤3
-        // ========================================================================
-        
-        // float l_force = powf(l, (float)index);  // ← 修改：注释掉（已移到前面）
-        // float3 F_total_o_vec = F_normal_o_vec + F_tangential_o_vec + tof_o;  // ← 修改：注释掉
-        
-        // force = F_total_o_vec * l_force;  // ← 修改：注释掉
 
         // ========================================================================
         // SUP 步骤 4：更新缩放后系统中的历史变量
