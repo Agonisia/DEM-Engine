@@ -51,6 +51,18 @@ SET(DEMOS
 		DEMdemo_HopperSphereCylinder
 		DEMdemo_HopperSphereMeshedCylinder
 		DEMdemo_FractureBox
+		# SUP (scaled-up particle) demos, Agonisia fork
+		SUPdemo_Repose
+		SUPdemo_BulkDensity
+		SUPdemo_TestOverlap
+		SUPdemo_BulkCompress
+		SUPdemo_Mixer_Part1
+		SUPdemo_Mixer_Part2
+		SUPdemo_Mixer_Dual_Part1
+		SUPdemo_Mixer_Dual_Part2
+		SUPdemo_Mixer_Dual_Extra
+		SUPdemo_Mixer_DualDensity_Part1
+		SUPdemo_Mixer_DualDensity_Part2
 )
 
 # ------------------------------------------------------------------------------
