@@ -37,8 +37,8 @@ ForceModelSUP.cu sha12 = `8bd3068c99d8`（l² 修复版，与原 eeb0b95abb63 �
 ```bash
 git clone <repo> && cd DEM-Engine && git switch genesis
 cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build && ninja -C build   # 首次全量构建
-python3 sta_mixer_f2_batch.py --dry-run        # 检查计划
-tmux new -s f2 'python3 sta_mixer_f2_batch.py --stage all 2>&1 | tee mix_f2.log'
+python3 analysis/sta_mixer_f2_batch.py --dry-run        # 检查计划
+tmux new -s f2 'python3 analysis/sta_mixer_f2_batch.py --stage all 2>&1 | tee mix_f2.log'
 ```
 
 - 并行度 = GPU 数（`--devices 0,1`），每卡同时仅 1 条任务（显式 CUDA_VISIBLE_DEVICES，

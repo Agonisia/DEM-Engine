@@ -25,10 +25,10 @@ L2_WORK_RECORD_AND_LOSS_INVENTORY_20260916.md）：
   * 硬编码路径修正：Part2 源内 /home/huyuze/DEM-Engine 一律补丁为本仓库绝对路径
 
 用法（目标机，非本机）：
-  python3 sta_mixer_f2_batch.py --dry-run          # 干跑：打印计划不执行
-  python3 sta_mixer_f2_batch.py --stage all        # 全流程
-  python3 sta_mixer_f2_batch.py --stage gen        # 只生成输入
-  python3 sta_mixer_f2_batch.py --stage mix --ses 000 005  # 补跑指定 se
+  python3 analysis/sta_mixer_f2_batch.py --dry-run          # 干跑：打印计划不执行
+  python3 analysis/sta_mixer_f2_batch.py --stage all        # 全流程
+  python3 analysis/sta_mixer_f2_batch.py --stage gen        # 只生成输入
+  python3 analysis/sta_mixer_f2_batch.py --stage mix --ses 000 005  # 补跑指定 se
 """
 
 import argparse
@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent          # 脚本应在仓库根
+REPO = Path(__file__).resolve().parent.parent   # 脚本在 analysis/，仓库根为上一级
 BUILD = REPO / "build"
 ROOT = BUILD / "f2_batch"                        # manifest / f2exe / gen 工作区
 MANIFEST = ROOT / "manifest.csv"

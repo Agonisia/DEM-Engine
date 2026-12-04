@@ -14,8 +14,8 @@ import multiprocessing
 
 class MixerTestRunner:
     def __init__(self):
-        # 获取脚本所在目录（即DEM-Engine目录）
-        self.project_root = Path(__file__).parent.resolve()
+        # 脚本位于 analysis/，仓库根（DEM-Engine 目录）是其上一级
+        self.project_root = Path(__file__).resolve().parent.parent
         
         # 源文件和构建设置
         self.source_file = self.project_root / "src/demo/SUPdemo_Mixer_Part2.cpp"  
