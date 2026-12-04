@@ -63,6 +63,7 @@ SET(DEMOS
 		SUPdemo_Mixer_Dual_Extra
 		SUPdemo_Mixer_DualDensity_Part1
 		SUPdemo_Mixer_DualDensity_Part2
+		SUPtest_SingleContact
 )
 
 # ------------------------------------------------------------------------------
