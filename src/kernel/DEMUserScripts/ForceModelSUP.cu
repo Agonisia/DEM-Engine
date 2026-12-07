@@ -42,7 +42,13 @@
 //   - delta_time 的原尺度增量改为 ts/ℓ（与 delta_tan 相同）。s 系每步增加 ts；261205 每步增加 ℓ·ts。
 
 //==========================================================================================================
-// 滚阻扭转分量写法：0 = A，1 = B（默认），2 = C。单接触测试按此行文本替换出 A/C 对比构建
+// 滚阻扭转分量写法：0 = A，1 = B（默认），2 = C。
+//   切到 C 要手动把下一行的常量改成 2：正式算例（analysis/sta_mixer_f2_batch.py 等）直接 JIT 本文件，
+//   不会改写这个值。只有单接触测试 SUPtest_SingleContact 按 roll_mode 参数改写下一行文本，生成 A/C 对比构建。
+//   C 目前没有扭转摩擦项：上游 contactResistanceTorque（DEMHelperKernels.cuh）里由 Cspin 控制的
+//   spinning 力矩 3π/16·Cspin·F_N·a 没有移植，纯扭转时 M = 0（B 也是 0）。
+//   本文件任何改动（包括注释）都会改变 sha12，须同步 analysis/sta_mixer_f2_batch.py 的 EXPECTED_MODEL_SHA12
+//   和 analysis/sup_singlecontact_check.py 的 KNOWN_MODELS。
 constexpr int SUP_ROLL_MODE = 1;
 
 // 获取缩放因子

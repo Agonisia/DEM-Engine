@@ -37,9 +37,14 @@ import numpy as np
 # SUP_ROLL_MODE digit rewritten by the harness (roll_mode argument).
 KNOWN_MODELS = {
     "6aafa268e7db": (261205, "A"),
-    "1ae4535a758a": (261207, "B"),  # = repository file (SUP_ROLL_MODE = 1)
+    # 5eca188b text; differs from the current file only in comments (archive v261207_1ae4535a758a)
+    "1ae4535a758a": (261207, "B"),
     "31b6f18d3c20": (261207, "A"),
     "92b02c3f5626": (261207, "C"),
+    # current text (comment on switching to C added), physics identical to 5eca188b
+    "2d95170a17e4": (261207, "B"),  # = repository file (SUP_ROLL_MODE = 1)
+    "be0d2933a61b": (261207, "A"),
+    "b0cbf9fb5156": (261207, "C"),
 }
 MODES = ("A", "B", "C")
 OMEGA_REG = 1e-3  # mode C regularisation threshold, rad/s in the O system
