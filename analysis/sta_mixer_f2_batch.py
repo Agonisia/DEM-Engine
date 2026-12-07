@@ -23,7 +23,8 @@ L2_WORK_RECORD_AND_LOSS_INVENTORY_20260916.md）：
   * 看门狗：输出帧数停滞 --stall-minutes 判死锁，击杀并标记 failed(stall)
   * 前置校验：ForceModelSUP.cu 哈希必须是预期版本，否则拒绝开跑
     （genesis/DEME 2.1：l² 修复版 8bd3068c99d8；sup3/DEME 3.2：直接力矩接口移植版 5c8d1ecc74bf，
-     其后按论文修正为 VERSION_261205 6aafa268e7db，现为 VERSION_261207：滚阻 B 2d95170a17e4，对照 C b0cbf9fb5156）
+     其后按论文修正为 VERSION_261205 6aafa268e7db、VERSION_261207，现为 VERSION_261208：
+     滚阻 B 304a0d224ff5，对照 C 18e0617f7ebc）
   * 硬编码路径修正：Part2 源内 /home/huyuze/DEM-Engine 一律补丁为本仓库绝对路径
 
 用法（目标机，非本机）：
@@ -55,13 +56,15 @@ LOGDIR = REPO / "mixer_logs" / "f2"
 # ForceModelSUP.cu 预期版本。genesis（DEME 2.1）为 l² 修复版 "8bd3068c99d8"（36dcf8b 后）；
 # sup3（DEME 3.2）先为同一物理模型改用 A/B_only_torque 接口的移植版 "5c8d1ecc74bf"，
 # 2026-12-05 为 VERSION_261205（SJKR-F、去 0.1R 截断、D4/D5、CDT 滚阻直接力矩）"6aafa268e7db"，已停用。
-# 2026-12-07 起为 VERSION_261207（滚阻去扭转分量、壁侧不做力臂修正、delta_time 按 O 系计时）。
-# 仓库默认 SUP_ROLL_MODE = 1（B）；把该常量改为 2 得到对照用 C。A（=261205 字面写法）不放行。
-# 5eca188b 的文本（B 1ae4535a758a / C 92b02c3f5626）只比现行少一段注释，物理相同，已从表中撤下。
+# 2026-12-07 为 VERSION_261207（滚阻去扭转分量、壁侧不做力臂修正、delta_time 按 O 系计时）。
+# 2026-12-08 起为 VERSION_261208（跨级接触：力矩按侧 l_i、黏附用对称 l_p，SUP_LPAIR_MODE = 2 调和平均）。
+#   同级接触（l_A == l_B）与 261207 逐字节相同，跨级接触改变；261207 的 B 2d95170a17e4 / C b0cbf9fb5156 已撤下。
+# 仓库默认 SUP_ROLL_MODE = 1（B）；把该常量改为 2 得到对照用 C。A（=261205 字面写法）不放行；
+# SUP_LPAIR_MODE 的其他取值（0 = 261207 的 A 侧 l，1/3/4/5）只用于单接触测试，不放行。
 # 改动力模型后须同步更新此表；manifest 的 model_sha256 列记录实际所用变体。
 EXPECTED_MODEL_SHA12 = {
-    "2d95170a17e4": "VERSION_261207 roll B (default)",
-    "b0cbf9fb5156": "VERSION_261207 roll C (comparison; set SUP_ROLL_MODE = 2 by hand)",
+    "304a0d224ff5": "VERSION_261208 roll B, l_p harm (default)",
+    "18e0617f7ebc": "VERSION_261208 roll C, l_p harm (comparison; set SUP_ROLL_MODE = 2 by hand)",
 }
 
 # 三类型注册表：源文件、输入目录/文件前缀、Part1 输出目录 glob、Part1 输出文件前缀

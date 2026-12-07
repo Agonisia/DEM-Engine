@@ -40,6 +40,21 @@
 //   - l³→l² 力臂修正只加在球一侧：网格/解析面的力臂是实际尺寸，不做 1/ℓ 修正
 //     （261205 对网格一侧也加了修正，网格受到的接触力矩被缩小为 1/ℓ）。
 //   - delta_time 的原尺度增量改为 ts/ℓ（与 delta_tan 相同）。s 系每步增加 ts；261205 每步增加 ℓ·ts。
+// VERSION_261208：跨级接触（ℓ_A ≠ ℓ_B）。261207 只用 A 侧的 ℓ，B 侧力矩因此差 ℓ_A/ℓ_B 倍，
+//   结果还随 A/B 顺序变化。改法：
+//   - 每侧读取 ℓ_A = scale_factor_l[bodyAMatType] 和 ℓ_B = scale_factor_l[bodyBMatType]，小于 1e-5 时取 1。
+//     非球一侧（网格或解析面）用球一侧的 ℓ；两侧都不是球时沿用 261207（两侧都取 ℓ_A）。
+//   - 接触律的 O 系换算统一用对称的成对值 ℓ_p（代码中的变量 l），涉及 δ、R、locCP、ω、m、切向与时间历史，
+//     以及 l_force = ℓ²。ℓ_p 的取法见 SUP_LPAIR_MODE。ℓ_A = ℓ_B 时 ℓ_p 精确等于该值。
+//     在 S 几何下，SUP 的 ℓ² 缩放后的 Hertz、阻尼、Mindlin 切向与摩擦上限都等于原生律，与 ℓ_p 无关。
+//     ℓ_p 只通过黏附（等效 γ_S = ℓ_p·γ）和 C 模式的 1e-3 rad/s 阈值进入结果。
+//   - 力矩按侧计算：T_i = [(CP − x_i)×F_i + M_nat,i] / ℓ_i，M_nat 为 S 系的原生滚阻。代码中对应为：
+//       A 侧伪力 (1/ℓ_A − 1)·force，滚阻 +M_S·ℓ_p/ℓ_A；
+//       B 侧伪力 (1/ℓ_B − 1)·force，滚阻 −M_S·ℓ_p/ℓ_B。M_S = M_nat/ℓ_p。
+//     这等价于把颗粒 i 的转动惯量换成 ℓ_i·I_i 的原生 DEM：精确守恒 L* = Σ(x×mv + ℓ_i·I_i·ω)，
+//     接触功率仍是原生的 F·v_rel + M·ω_rel，只耗散不注能。
+//     不能用成对 ℓ_p 统一除力矩：ℓ_A ≠ ℓ_B 时会破坏 L* 守恒，并且可能注入能量。
+//   - 同级接触以及网格/解析面接触的计算与 261207 逐位相同。墙视为外部物体：力臂不做修正，滚阻为 −M_nat/ℓ_球。
 
 //==========================================================================================================
 // 滚阻扭转分量写法：0 = A，1 = B（默认），2 = C。
@@ -50,13 +65,54 @@
 //   本文件任何改动（包括注释）都会改变 sha12，须同步 analysis/sta_mixer_f2_batch.py 的 EXPECTED_MODEL_SHA12
 //   和 analysis/sup_singlecontact_check.py 的 KNOWN_MODELS。
 constexpr int SUP_ROLL_MODE = 1;
+// 跨级接触的成对 ℓ_p（VERSION_261208）：
+//   0 = 261207 旧行为（ℓ_B := ℓ_A，只用 A 侧，仅供回归对照）
+//   1 = min，2 = 调和平均 2ℓ_Aℓ_B/(ℓ_A+ℓ_B)（默认），3 = 几何平均，4 = 算术平均，5 = max
+//   只影响 ℓ_A ≠ ℓ_B 的粒间接触：干接触时只改变 C 模式的正则阈值，有黏附时 γ_S = ℓ_p·γ。
+//   SUPtest_SingleContact 的 lpair 参数会改写下一行文本；正式算例使用文件里的值。
+constexpr int SUP_LPAIR_MODE = 2;
 
-// 获取缩放因子
-float l = scale_factor_l[bodyAMatType]; // SUP缩放因子
+// 获取缩放因子：每侧 ℓ_A、ℓ_B；接触律用成对 ℓ_p（变量 l），见文件头 VERSION_261208
+float l_A = scale_factor_l[bodyAMatType];
+float l_B = scale_factor_l[bodyBMatType];
 float index = 2; // 力的缩放指数，通常为2
 
-if (l < 1e-5f) {
-    l = 1.0f;
+if (l_A < 1e-5f) {
+    l_A = 1.0f;
+}
+if (l_B < 1e-5f) {
+    l_B = 1.0f;
+}
+float l;  // 成对 ℓ_p
+if constexpr (SUP_LPAIR_MODE == 0) {
+    l_B = l_A;
+    l = l_A;
+} else {
+    if constexpr (AType != deme::GEO_T_SPHERE && BType != deme::GEO_T_SPHERE) {
+        l_B = l_A;  // 两侧都不是球：保持 261207 行为（只用 A 侧）
+    } else if constexpr (AType != deme::GEO_T_SPHERE) {
+        l_A = l_B;
+    } else if constexpr (BType != deme::GEO_T_SPHERE) {
+        l_B = l_A;
+    }
+    if (l_A == l_B) {
+        l = l_A;
+    } else {
+        // 先按大小排序再计算，保证结果与 A/B 顺序逐位无关
+        const float l_lo = fminf(l_A, l_B);
+        const float l_hi = fmaxf(l_A, l_B);
+        if constexpr (SUP_LPAIR_MODE == 1) {
+            l = l_lo;
+        } else if constexpr (SUP_LPAIR_MODE == 2) {
+            l = 2.0f * l_lo * l_hi / (l_lo + l_hi);
+        } else if constexpr (SUP_LPAIR_MODE == 3) {
+            l = sqrtf(l_lo * l_hi);
+        } else if constexpr (SUP_LPAIR_MODE == 4) {
+            l = 0.5f * (l_lo + l_hi);
+        } else {
+            l = l_hi;
+        }
+    }
 }
 
 // VERSION_261205：不再截断重叠量（原 overlap ≤ 0.1·min(R_A,R_B)）
@@ -161,7 +217,8 @@ if (overlap_s > 0) {
         float3 F_normal_o_vec = make_float3(0.f, 0.f, 0.f);
         // 只产生力矩的伪力（全局系，s 系量纲），末尾换算为 A/B_only_torque；
         // VERSION_261205 起只承载 l³→l² 力臂修正，滚阻不再走这里
-        float3 sup_tof = make_float3(0.f, 0.f, 0.f);
+        float3 sup_tof = make_float3(0.f, 0.f, 0.f);    // A 侧（VERSION_261208 起按侧）
+        float3 sup_tof_B = make_float3(0.f, 0.f, 0.f);  // B 侧，换算时取负
         
         // 提前计算力的缩放因子
         float l_force = powf(l, (float)index);
@@ -238,6 +295,7 @@ if (overlap_s > 0) {
         // M_O = −μ_r·r*_O·F_N·ê，ω_rel = ω_A − ω_B（原尺度、全局系）；M_S = ℓ²·M_O（式25）
         // ê 由 SUP_ROLL_MODE 决定（见文件头 VERSION_261207）
         // 约定同上游 FullHertzianForceModel：A_only_torque += M，B_only_torque −= M
+        // VERSION_261208：M_S = M_nat/ℓ_p，按侧换成 M_nat/ℓ_i，即乘以 ℓ_p/ℓ_i（同级时该因子精确为 1）
         if (Crr_cnt > 0.0f) {
             float3 omegaA_o_g = ARotVel_o;  // owner 局部系 → 全局系
             float3 omegaB_o_g = BRotVel_o;
@@ -261,8 +319,8 @@ if (overlap_s > 0) {
                     M_roll_s = -M_mag_s * e_hat;
                 }
             }
-            A_only_torque += M_roll_s;
-            B_only_torque -= M_roll_s;
+            A_only_torque += M_roll_s * (l / l_A);
+            B_only_torque -= M_roll_s * (l / l_B);
         }
 
         // l³→l² 修复（260914）：力臂伪力法。引擎力矩汇总用 s 系实际力臂 r_s，力分量给出
@@ -270,7 +328,9 @@ if (overlap_s > 0) {
         // 对纯扭矩通道 tof 追加 (1/l−1)·force 伪力，使通道总和为 force/l + tof：
         //   r_s×(force/l) = l²·M_o^F；平动 force 逐位不变（tof 不进入平动路径）。
         // l=1 时此项恒为零。
-        sup_tof += (1.0f / l - 1.0f) * force;
+        // VERSION_261208：力臂修正按侧取 ℓ_A、ℓ_B（力臂 r_s,i 属于各自颗粒）
+        sup_tof += (1.0f / l_A - 1.0f) * force;
+        sup_tof_B += (1.0f / l_B - 1.0f) * force;
 
         // DEME 3.2：把伪力 sup_tof 换算成全局系直接力矩（见文件头 VERSION_261204）
         // VERSION_261207：只对球一侧换算；网格/解析面的力臂是实际尺寸，力矩应为 r×F_S
@@ -284,7 +344,7 @@ if (overlap_s > 0) {
             if constexpr (BType == deme::GEO_T_SPHERE) {
                 float3 armB = locCPB;
                 applyOriQToVector3(armB, BOriQ);
-                B_only_torque += cross(armB, -sup_tof);
+                B_only_torque += cross(armB, -sup_tof_B);
             }
         }
 

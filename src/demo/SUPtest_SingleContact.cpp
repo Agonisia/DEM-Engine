@@ -16,14 +16,24 @@
 //  kind 3 (CoR):   two FREE spheres in head-on approach (relative speed vin, initial gap 2 um), mu = Crr = 0.
 //                  Velocities are read after phase 2 (n_cor additional steps) -> coefficient of restitution.
 //
-//  CSV: all y coordinates (P0y, P1y, CPy) are relative to the case's slot origin y_first + pitch*i
-//  (before 261207 CPy was absolute). P1 of kinds 1/2 is the wall owner position.
+//                  (261208) with vt1 != 0, p1 also moves along +y (oblique impact), and free collisions
+//                  report full before/after states (positions, velocities, angular velocities, m, I).
 //
-//  Usage: SUPtest_SingleContact [out.csv] [nsteps=50] [force_model_file=ForceModelSUP.cu] [roll_mode=A|B|C]
+//  (261208) Cases 0..33 keep their slots (column x = 0) and produce the same physics values as 261207.
+//  Later cases go to a second column at x = -6 mm. p1 of kind 0 may spin about +z (wz1). I0fac / I1fac
+//  scale the moment of inertia (native comparison runs for the SUP <-> "native with I_i -> l_i I_i" equivalence).
+//
+//  CSV: all y coordinates (P0y, P1y, CPy, Pa0y, Pa1y) are relative to the case's slot origin, and all x
+//  coordinates are relative to the case's column x offset (before 261207 CPy was absolute). P1 of kinds 1/2
+//  is the wall owner position. Columns up to dt are unchanged from 261207; 261208 appends columns after dt.
+//
+//  Usage: SUPtest_SingleContact [out.csv] [nsteps=50] [force_model_file=ForceModelSUP.cu] [roll_mode=A|B|C|-]
+//                               [lpair=0..5]
 //  The model file is resolved as given (absolute/relative path) first, then in kernel/DEMUserScripts.
-//  roll_mode (optional) rewrites the literal "constexpr int SUP_ROLL_MODE = N;" of the model text before JIT
-//  (A=0, B=1, C=2). The effective model text is written next to the CSV as <out.csv>.model.cu, so the checker
-//  can identify the exact build by its sha256.
+//  roll_mode (optional; "-" = keep) rewrites the literal "constexpr int SUP_ROLL_MODE = N;" of the model text
+//  before JIT (A=0, B=1, C=2). lpair (optional) rewrites "constexpr int SUP_LPAIR_MODE = N;" (261208 model).
+//  The effective model text is written next to the CSV as <out.csv>.model.cu, so the checker can identify
+//  the exact build by its sha256.
 
 #include <DEM/API.h>
 
@@ -55,7 +65,24 @@ struct Case {
     int kind = 0;   // 0 pair, 1 sphere-plane, 2 sphere-mesh, 3 free head-on collision
     float wx0 = 0;  // prescribed +x angular velocity of p0
     float vin = 0;  // kind 3: initial approach speed
+    float wz1 = 0;  // (261208) prescribed +z angular velocity of p1 (kind 0)
+    float I0fac = 1, I1fac = 1;  // (261208) moment of inertia = Ifac * 2/5 m r^2
 };
+
+// Single-sphere clump template; Ifac == 1 uses the default 2/5 m r^2 (bitwise as before)
+static std::shared_ptr<DEMClumpTemplate> sphere_type(DEMSolver& sim,
+                                                     float m,
+                                                     float r,
+                                                     float Ifac,
+                                                     const std::shared_ptr<DEMMaterial>& mat) {
+    if (Ifac == 1.f)
+        return sim.LoadSphereType(m, r, mat);
+    return sim.LoadSphereType(m, (float)(Ifac * (2.0 / 5.0 * m * r * r)), r, mat);
+}
+
+static float sphere_moi(float m, float r, float Ifac) {
+    return Ifac == 1.f ? (float)(2.0 / 5.0 * m * r * r) : (float)(Ifac * (2.0 / 5.0 * m * r * r));
+}
 
 static std::string read_text(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -67,7 +94,7 @@ static std::string read_text(const std::filesystem::path& p) {
 int main(int argc, char** argv) {
     const float R = 0.5e-3f;
     const float S45 = 7.0710678f;  // 10 / sqrt(2)
-    // name, R0, R1, l0, l1, gamma, dfrac, mu, crr, vt1, wz0, swap, rotx, kind, wx0, vin
+    // name, R0, R1, l0, l1, gamma, dfrac, mu, crr, vt1, wz0, swap, rotx, kind, wx0, vin, wz1, I0fac, I1fac
     std::vector<Case> cases = {
         // --- normal force, native (l=1): Hertz / JKR / truncation
         {"N_hertz", R, R, 1, 1, 0.f, 0.05f, 0, 0, 0, 0, 0},
@@ -115,6 +142,26 @@ int main(int argc, char** argv) {
         {"C_l1", R, R, 1, 1, 0.f, 0.f, 0, 0, 0, 0, 0, 0, 3, 0.f, 0.2f},
         {"C_l2", R, R, 2, 2, 0.f, 0.f, 0, 0, 0, 0, 0, 0, 3, 0.f, 0.2f},
         {"C_l4", R, R, 4, 4, 0.f, 0.f, 0, 0, 0, 0, 0, 0, 3, 0.f, 0.2f},
+        // ===== (added 261208, second column) cross-level contacts l0 != l1 =====
+        // --- dry contact (gamma = 0) with sliding, friction and rolling: the force must equal the native (1|1)
+        //     force, and l_i * T_i must equal the native torque on body i. p0 (2R) spins about (1,0,1)/sqrt2
+        //     (45 deg to n, so rolling modes A/B/C differ), p1 (R) slides +y and spins about -z.
+        {"XD_ref", 2 * R, R, 1, 1, 0.f, 0.05f, 0.5f, 0.03f, 0.01f, S45, 0, 0, 0, S45, 0, -5.f},
+        {"XD_c", 2 * R, R, 2, 1, 0.f, 0.05f, 0.5f, 0.03f, 0.01f, S45, 0, 0, 0, S45, 0, -5.f},
+        {"XD_f", 2 * R, R, 2, 1, 0.f, 0.05f, 0.5f, 0.03f, 0.01f, S45, 1, 0, 0, S45, 0, -5.f},
+        {"XD_42", 2 * R, R, 4, 2, 0.f, 0.05f, 0.5f, 0.03f, 0.01f, S45, 0, 0, 0, S45, 0, -5.f},
+        {"XD_12", 2 * R, R, 1, 2, 0.f, 0.05f, 0.5f, 0.03f, 0.01f, S45, 0, 0, 0, S45, 0, -5.f},
+        // --- co-rotation (omega_0 = omega_1): omega_rel = 0 must give no rolling couple when l0 != l1
+        {"XR_corot", 2 * R, R, 2, 1, 0.f, 0.05f, 0, 0.03f, 0, 10.f, 0, 0, 0, 0.f, 0, 10.f},
+        // --- free head-on collision with unequal sizes and l: restitution must equal C_l1
+        {"C_x21", 2 * R, R, 2, 1, 0.f, 0.f, 0, 0, 0, 0, 0, 0, 3, 0.f, 0.2f},
+        // --- free oblique collision (mu, Crr > 0, p1 moves +y): SUP(l0|l1) must give the same final state as
+        //     native (1|1) with I_i -> l_i I_i; L* = sum(x x m v + l_i I_i w) conserved.
+        {"C_obl_l2", 2 * R, R, 2, 2, 0.f, 0.f, 0.3f, 0.03f, 0.1f, 0, 0, 0, 3, 0.f, 0.2f},
+        {"C_obl_n22", 2 * R, R, 1, 1, 0.f, 0.f, 0.3f, 0.03f, 0.1f, 0, 0, 0, 3, 0.f, 0.2f, 0.f, 2.f, 2.f},
+        {"C_obl_x21", 2 * R, R, 2, 1, 0.f, 0.f, 0.3f, 0.03f, 0.1f, 0, 0, 0, 3, 0.f, 0.2f},
+        {"C_obl_x21s", 2 * R, R, 2, 1, 0.f, 0.f, 0.3f, 0.03f, 0.1f, 0, 1, 0, 3, 0.f, 0.2f},
+        {"C_obl_n21", 2 * R, R, 1, 1, 0.f, 0.f, 0.3f, 0.03f, 0.1f, 0, 0, 0, 3, 0.f, 0.2f, 0.f, 2.f, 1.f},
     };
     if (const char* ks = std::getenv("SUPTEST_KINDS")) {  // debugging aid: "01" keeps kinds 0 and 1 only
         const std::string keep(ks);
@@ -155,6 +202,8 @@ int main(int argc, char** argv) {
     }
     std::string model_text = read_text(mpath);
     std::string roll_mode = (argc > 4) ? argv[4] : "";
+    if (roll_mode == "-")
+        roll_mode.clear();
     if (!roll_mode.empty()) {
         const std::string key = "constexpr int SUP_ROLL_MODE = ";
         const size_t p = model_text.find(key);
@@ -170,12 +219,26 @@ int main(int argc, char** argv) {
         }
         model_text[p + key.size()] = d;
     }
+    const std::string lpair = (argc > 5) ? argv[5] : "";
+    if (!lpair.empty()) {
+        const std::string key = "constexpr int SUP_LPAIR_MODE = ";
+        const size_t p = model_text.find(key);
+        if (p == std::string::npos || model_text.find(key, p + 1) != std::string::npos) {
+            std::fprintf(stderr, "lpair given but '%s' not found exactly once in %s\n", key.c_str(), mpath.c_str());
+            return 1;
+        }
+        if (lpair.size() != 1 || lpair[0] < '0' || lpair[0] > '5') {
+            std::fprintf(stderr, "lpair must be a single digit 0..5\n");
+            return 1;
+        }
+        model_text[p + key.size()] = lpair[0];
+    }
     if (!out_path.empty()) {
         std::ofstream mf(out_path + ".model.cu", std::ios::binary);
         mf << model_text;
     }
-    std::fprintf(stderr, "[SUPtest] force model: %s  roll_mode override: %s\n", mpath.c_str(),
-                 roll_mode.empty() ? "(none)" : roll_mode.c_str());
+    std::fprintf(stderr, "[SUPtest] force model: %s  roll_mode override: %s  lpair override: %s\n", mpath.c_str(),
+                 roll_mode.empty() ? "(none)" : roll_mode.c_str(), lpair.empty() ? "(none)" : lpair.c_str());
     auto model = sim.DefineContactForceModel(model_text);
     model->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cohesion", "scale_factor_l"});
     model->SetMustPairwiseMatProp({"CoR", "mu", "Crr", "Cohesion"});
@@ -194,6 +257,11 @@ int main(int argc, char** argv) {
     }
 
     auto mass = [&](float r) { return rho * 4.f / 3.f * PI_F * r * r * r; };
+    // (261208) slot layout: SLOTS_PER_COL cases per column along y; column c sits at x = -6 mm * c.
+    // The first 34 cases keep their 261207 positions (x = 0, y = y_first + pitch * i).
+    const size_t SLOTS_PER_COL = 34;
+    auto slot_y = [&](size_t i) { return y_first + pitch * (i % SLOTS_PER_COL); };
+    auto slot_x = [&](size_t i) { return (i / SLOTS_PER_COL) ? -6e-3f * (float)(i / SLOTS_PER_COL) : 0.f; };
 
     std::vector<std::shared_ptr<DEMClumpTemplate>> types;
     std::vector<float3> pos, vel;
@@ -234,21 +302,23 @@ int main(int argc, char** argv) {
         sim.SetMaterialPropertyPair("mu", m0, m1, c.mu);
         sim.SetMaterialPropertyPair("Crr", m0, m1, c.crr);
         sim.SetMaterialPropertyPair("Cohesion", m0, m1, c.gamma);
-        auto t0 = sim.LoadSphereType(mass(c.R0), c.R0, m0);
-        auto t1 = sim.LoadSphereType(mass(c.R1), c.R1, m1);
+        auto t0 = sphere_type(sim, mass(c.R0), c.R0, c.I0fac, m0);
+        auto t1 = sphere_type(sim, mass(c.R1), c.R1, c.I1fac, m1);
 
-        const float y = y_first + pitch * i;
+        const float y = slot_y(i);
+        const float xoff = slot_x(i);
         const float delta = c.dfrac * std::min(c.R0, c.R1);
         const unsigned int f0 = 10 + 2 * i, f1 = 11 + 2 * i;
         const std::string wx = std::to_string(c.wx0), wz = std::to_string(c.wz0), vt = std::to_string(c.vt1);
-        float3 p0 = make_float3(0, y, 0), p1 = make_float3(c.R0 + c.R1 - delta, y, 0);
+        const std::string wz1 = (c.wz1 == 0.f) ? std::string("0") : std::to_string(c.wz1);
+        float3 p0 = make_float3(xoff, y, 0), p1 = make_float3(xoff + (c.R0 + c.R1 - delta), y, 0);
         float3 v0 = make_float3(0, 0, 0), v1 = v0;
 
         if (c.kind == 0) {
             sim.SetFamilyPrescribedLinVel(f0, "0", "0", "0");
             sim.SetFamilyPrescribedAngVel(f0, wx, "0", wz);
             sim.SetFamilyPrescribedLinVel(f1, "0", vt, "0");
-            sim.SetFamilyPrescribedAngVel(f1, "0", "0", "0");
+            sim.SetFamilyPrescribedAngVel(f1, "0", "0", wz1);
         } else if (c.kind == 1 || c.kind == 2) {
             sim.SetFamilyPrescribedLinVel(f0, "0", vt, "0");
             sim.SetFamilyPrescribedAngVel(f0, wx, "0", wz);
@@ -256,13 +326,13 @@ int main(int argc, char** argv) {
             if (c.kind == 1) {
                 // alternate below / above so that each sphere sees exactly one (infinite) plane
                 const float s = (n_plane++ % 2 == 0) ? -1.f : 1.f;
-                p0 = make_float3(0, y, s * plane_z);
+                p0 = make_float3(xoff, y, s * plane_z);
                 wall_z[i] = s * (plane_z + c.R0 - delta);
-                auto pl = sim.AddBCPlane(make_float3(0, y, wall_z[i]), make_float3(0, 0, -s), m1);
+                auto pl = sim.AddBCPlane(make_float3(xoff, y, wall_z[i]), make_float3(0, 0, -s), m1);
                 pl->SetFamily(f1);
                 wall_trk[i] = sim.Track(pl);
             } else {
-                wall_x[i] = c.R0 - delta;
+                wall_x[i] = xoff + (c.R0 - delta);
                 auto mesh = sim.AddWavefrontMeshObject(obj_path.string(), m1, false, false);
                 mesh->SetFamily(f1);
                 mesh->SetMass(1.f);
@@ -271,10 +341,10 @@ int main(int argc, char** argv) {
                 wall_trk[i] = sim.Track(mesh);
             }
         } else {  // kind 3: free spheres, no prescription
-            p0 = make_float3(-c.R0 - 0.5f * cor_gap, y, 0);
-            p1 = make_float3(c.R1 + 0.5f * cor_gap, y, 0);
+            p0 = make_float3(xoff + (-c.R0 - 0.5f * cor_gap), y, 0);
+            p1 = make_float3(xoff + (c.R1 + 0.5f * cor_gap), y, 0);
             v0 = make_float3(0.5f * c.vin, 0, 0);
-            v1 = make_float3(-0.5f * c.vin, 0, 0);
+            v1 = make_float3(-0.5f * c.vin, c.vt1, 0);  // (261208) vt1 != 0: oblique impact
         }
 
         // DEME oriQ is (x, y, z, w); identity = (0, 0, 0, 1)
@@ -343,6 +413,8 @@ int main(int argc, char** argv) {
         float4 Q0{};
         float dtime = 0, dgeo = 0;
         float V0b = 0, V1b = 0, V0a = 0, V1a = 0;
+        // (261208) p1 angular velocity after phase 1; full kind-3 states after phase 1 (b) and phase 2 (a)
+        float3 W1{}, Vb0{}, Vb1{}, Pa0{}, Pa1{}, Va0{}, Va1{}, Wa0{}, Wa1{};
     };
     std::vector<Row> rows(NC);
     for (size_t i = 0; i < NC; i++) {
@@ -389,9 +461,13 @@ int main(int argc, char** argv) {
         } else {
             r.dgeo = c.R0 - (wall_x[i] - r.P0.x);
         }
+        if (c.kind == 0 || c.kind == 3)
+            r.W1 = trk->AngVelGlobal(idx1[i]);
         if (c.kind == 3) {
             r.V0b = trk->Vel(idx0[i]).x;
             r.V1b = trk->Vel(idx1[i]).x;
+            r.Vb0 = trk->Vel(idx0[i]);
+            r.Vb1 = trk->Vel(idx1[i]);
         }
     }
 
@@ -405,6 +481,12 @@ int main(int argc, char** argv) {
         r.V1a = trk->Vel(idx1[i]).x;
         const float3 d = trk->Pos(idx1[i]) - trk->Pos(idx0[i]);
         r.dgeo = cases[i].R0 + cases[i].R1 - std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        r.Pa0 = trk->Pos(idx0[i]);
+        r.Pa1 = trk->Pos(idx1[i]);
+        r.Va0 = trk->Vel(idx0[i]);
+        r.Va1 = trk->Vel(idx1[i]);
+        r.Wa0 = trk->AngVelGlobal(idx0[i]);
+        r.Wa1 = trk->AngVelGlobal(idx1[i]);
     }
 
     FILE* out = stdout;
@@ -420,28 +502,41 @@ int main(int argc, char** argv) {
                  "FAx,FAy,FAz,TAx,TAy,TAz,TBx,TBy,TBz,CPx,CPy,CPz,"
                  "F0x,F0y,F0z,T0x,T0y,T0z,F1x,F1y,F1z,T1x,T1y,T1z,"
                  "P0x,P0y,P0z,P1x,P1y,P1z,W0x,W0y,W0z,rotx,WL0x,WL0y,WL0z,Q0x,Q0y,Q0z,Q0w,"
-                 "kind,wx0,vin,dgeo,Nx,Ny,Nz,dtime,V0b,V1b,V0a,V1a,n_cor,dt\n");
+                 "kind,wx0,vin,dgeo,Nx,Ny,Nz,dtime,V0b,V1b,V0a,V1a,n_cor,dt,"
+                 "wz1,I0fac,I1fac,xslot,m0,m1,I0,I1,W1x,W1y,W1z,Vb0x,Vb0y,Vb0z,Vb1x,Vb1y,Vb1z,"
+                 "Pa0x,Pa0y,Pa0z,Pa1x,Pa1y,Pa1z,Va0x,Va0y,Va0z,Va1x,Va1y,Va1z,Wa0x,Wa0y,Wa0z,Wa1x,Wa1y,Wa1z\n");
     for (size_t i = 0; i < NC; i++) {
         const Case& c = cases[i];
         const Row& r = rows[i];
-        const float yslot = y_first + pitch * i;
+        const float yslot = slot_y(i);
+        const float xslot = slot_x(i);
         std::fprintf(out,
                      "%s,%g,%g,%g,%g,%g,%g,%g,%g,%g,%g,%d,%d,%d,%ld,%ld,%u,%u,"
                      "%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,"
                      "%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,"
                      "%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,"
                      "%d,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,"
-                     "%d,%g,%g,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%d,%g\n",
+                     "%d,%g,%g,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%d,%g,",
                      c.name, c.R0, c.R1, c.l0, c.l1, c.gamma, c.dfrac, c.mu, c.crr, c.vt1, c.wz0, nsteps, c.swap,
                      r.nmatch, r.aOwner, r.bOwner, (unsigned)r.id0, (unsigned)r.id1,  //
-                     r.FA.x, r.FA.y, r.FA.z, r.TA.x, r.TA.y, r.TA.z, r.TB.x, r.TB.y, r.TB.z, r.CP.x, r.CP.y - yslot,
-                     r.CP.z,  //
+                     r.FA.x, r.FA.y, r.FA.z, r.TA.x, r.TA.y, r.TA.z, r.TB.x, r.TB.y, r.TB.z, r.CP.x - xslot,
+                     r.CP.y - yslot, r.CP.z,  //
                      r.F0.x, r.F0.y, r.F0.z, r.T0.x, r.T0.y, r.T0.z, r.F1.x, r.F1.y, r.F1.z, r.T1.x, r.T1.y, r.T1.z,  //
-                     r.P0.x, r.P0.y - yslot, r.P0.z, r.P1.x, r.P1.y - yslot, r.P1.z,  //
+                     r.P0.x - xslot, r.P0.y - yslot, r.P0.z, r.P1.x - xslot, r.P1.y - yslot, r.P1.z,  //
                      r.W0.x, r.W0.y, r.W0.z,  //
                      c.rotx, r.WL0.x, r.WL0.y, r.WL0.z, r.Q0.x, r.Q0.y, r.Q0.z, r.Q0.w,  //
                      c.kind, c.wx0, c.vin, r.dgeo, r.NN.x, r.NN.y, r.NN.z, r.dtime, r.V0b, r.V1b, r.V0a, r.V1a,
                      n_cor, dt);
+        const float m0 = mass(c.R0), m1 = mass(c.R1);
+        std::fprintf(out,
+                     "%g,%g,%g,%g,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,"
+                     "%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e,%.9e\n",
+                     c.wz1, c.I0fac, c.I1fac, xslot, m0, m1, sphere_moi(m0, c.R0, c.I0fac),
+                     sphere_moi(m1, c.R1, c.I1fac), r.W1.x, r.W1.y, r.W1.z, r.Vb0.x, r.Vb0.y, r.Vb0.z, r.Vb1.x,
+                     r.Vb1.y, r.Vb1.z,  //
+                     r.Pa0.x - xslot, r.Pa0.y - yslot, r.Pa0.z, r.Pa1.x - xslot, r.Pa1.y - yslot, r.Pa1.z,  //
+                     r.Va0.x, r.Va0.y, r.Va0.z, r.Va1.x, r.Va1.y, r.Va1.z,  //
+                     r.Wa0.x, r.Wa0.y, r.Wa0.z, r.Wa1.x, r.Wa1.y, r.Wa1.z);
     }
     std::fprintf(stderr, "[SUPtest] %zu cases, %zu contacts reported, %d + %d steps of %g s\n", NC, ncnt, nsteps,
                  n_cor, dt);
