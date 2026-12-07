@@ -62,7 +62,8 @@ int main() {
         {"CoR", 0.5},       // 恢复系数
         {"mu", 0.5},          // 滑动摩擦系数
         {"Crr", 0.03},      // 滚动摩擦系数
-        {"Cohesion", 0.08}        // 粘聚力
+        {"Cohesion", 0.08},       // 粘聚力
+        {"scale_factor_l", my_scale_factor}  // SUP ℓ: per-material (see ForceModelSUP.cu; walls follow the BulkDensity convention)
     });
 
     // 定义颗粒材料
@@ -72,7 +73,8 @@ int main() {
         {"CoR", 0.5},        
         {"mu", 0.5},
         {"Crr", 0.03},
-        {"Cohesion", 0.08}
+        {"Cohesion", 0.08},
+        {"scale_factor_l", my_scale_factor}
     });
 
     auto mat_type_smooth = DEMSim.LoadMaterial({
@@ -81,7 +83,8 @@ int main() {
         {"CoR", 0.1},        
         {"mu", 0},
         {"Crr", 0},
-        {"Cohesion", 0}
+        {"Cohesion", 0},
+        {"scale_factor_l", my_scale_factor}
     });
     
     // 设置材料相互作用属性 - 颗粒与墙壁
@@ -104,9 +107,9 @@ int main() {
  
     // 加载SUP接触力模型
     auto model_SUP = DEMSim.ReadContactForceModel("ForceModelSUP.cu");
-    model_SUP->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cohesion"});
+    model_SUP->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cohesion", "scale_factor_l"});
     model_SUP->SetMustPairwiseMatProp({"CoR", "mu", "Crr", "Cohesion"});
-    model_SUP->SetPerContactWildcards({"delta_time", "delta_tan_x", "delta_tan_y", "delta_tan_z", "scale_factor_l"});
+    model_SUP->SetPerContactWildcards({"delta_time", "delta_tan_x", "delta_tan_y", "delta_tan_z"});
 
 
     // =========================================================================
@@ -413,8 +416,7 @@ int main() {
     // Initialize the simulation system
     DEMSim.Initialize();
     
-    // Set initial conditions for SUP model
-    DEMSim.SetFamilyContactWildcardValueBoth(2, "scale_factor_l", my_scale_factor);
+    // SUP scale factor is the material property scale_factor_l (no per-contact wildcard since VERSION_261205)
 
     // =========================================================================
     // 8. OUTPUT SETUP 

@@ -29,8 +29,22 @@
 //     不再经伪力 r×F 施加。
 //   - 保留 l³→l² 力臂修正 (1/ℓ − 1)·force（VERSION_260914）。
 //   - ℓ 仍只取 A 侧（跨级 ℓ_pair 规则待定）。
+// VERSION_261207（用户 2026-12-07 裁决滚阻取 B、留 C 开关）：
+//   - 滚阻扭转分量：SUP_ROLL_MODE 选择写法，默认 1 = B。
+//       0 = A：M = −μ_r r* F_N ω̂_rel（261205 写法，Hu 2024 式21 字面，力矩含沿 n 的扭转分量）
+//       1 = B：先按 ω̂_rel 算 M，再去掉沿 n 的分量（LIGGGHTS rolling_model cdt，torsionTorque 默认 off；
+//              Hu 2024 所用实现）。|M| = μ_r r* F_N sinθ，纯扭转时为 0
+//       2 = C：只对 ω_roll = ω_rel − (ω_rel·n)n 归一化（上游 DEME 3.2 contactResistanceTorque，
+//              不含 Cspin 项），|ω_roll,O| < 1e-3 rad/s 时线性正则化。|M| = μ_r r* F_N
+//     三者在 θ = 90°（ω_rel ⊥ n）时完全相同。
+//   - l³→l² 力臂修正只加在球一侧：网格/解析面的力臂是实际尺寸，不做 1/ℓ 修正
+//     （261205 对网格一侧也加了修正，网格受到的接触力矩被缩小为 1/ℓ）。
+//   - delta_time 的原尺度增量改为 ts/ℓ（与 delta_tan 相同）。s 系每步增加 ts；261205 每步增加 ℓ·ts。
 
 //==========================================================================================================
+// 滚阻扭转分量写法：0 = A，1 = B（默认），2 = C。单接触测试按此行文本替换出 A/C 对比构建
+constexpr int SUP_ROLL_MODE = 1;
+
 // 获取缩放因子
 float l = scale_factor_l[bodyAMatType]; // SUP缩放因子
 float index = 2; // 力的缩放指数，通常为2
@@ -211,11 +225,12 @@ if (overlap_s > 0) {
             }
             
             force += tangent_force_o * l_force;
-            delta_time_o += ts;
+            delta_time_o += ts / l;  // 原尺度时间步 Δt_O = Δt_S/ℓ（Hu 2024 式27），同 delta_tan
         }
 
         // ============ CDT 滚动阻力（Hu 2024 式21），全局系直接力矩 ============
-        // M_O = −μ_r·r*_O·F_N·ω̂_rel，ω_rel = ω_A − ω_B（原尺度、全局系）；M_S = ℓ²·M_O（式25）
+        // M_O = −μ_r·r*_O·F_N·ê，ω_rel = ω_A − ω_B（原尺度、全局系）；M_S = ℓ²·M_O（式25）
+        // ê 由 SUP_ROLL_MODE 决定（见文件头 VERSION_261207）
         // 约定同上游 FullHertzianForceModel：A_only_torque += M，B_only_torque −= M
         if (Crr_cnt > 0.0f) {
             float3 omegaA_o_g = ARotVel_o;  // owner 局部系 → 全局系
@@ -223,14 +238,25 @@ if (overlap_s > 0) {
             applyOriQToVector3(omegaA_o_g, AOriQ);
             applyOriQToVector3(omegaB_o_g, BOriQ);
             const float3 omega_rel_o = omegaA_o_g - omegaB_o_g;
-            const float omega_rel_mag_o = length(omega_rel_o);
-            
-            if (omega_rel_mag_o > DEME_TINY_FLOAT) {
-                const float3 M_roll_s =
-                    (-Crr_cnt * R_star_o * F_N_eff_o * l_force / omega_rel_mag_o) * omega_rel_o;
-                A_only_torque += M_roll_s;
-                B_only_torque -= M_roll_s;
+            const float M_mag_s = Crr_cnt * R_star_o * F_N_eff_o * l_force;  // μ_r·r*_O·F_N,O·ℓ²
+
+            float3 M_roll_s = make_float3(0.f, 0.f, 0.f);
+            if constexpr (SUP_ROLL_MODE == 2) {
+                // C：只对滚动分量归一化，低于 1e-3 rad/s（原尺度）线性正则化
+                const float3 omega_roll_o = omega_rel_o - dot(omega_rel_o, B2A) * B2A;
+                M_roll_s = (-M_mag_s / fmaxf(length(omega_roll_o), 1e-3f)) * omega_roll_o;
+            } else {
+                const float omega_rel_mag_o = length(omega_rel_o);
+                if (omega_rel_mag_o > DEME_TINY_FLOAT) {
+                    float3 e_hat = omega_rel_o / omega_rel_mag_o;
+                    if constexpr (SUP_ROLL_MODE == 1) {
+                        e_hat -= dot(e_hat, B2A) * B2A;  // B：去掉沿 n 的扭转分量
+                    }
+                    M_roll_s = -M_mag_s * e_hat;
+                }
             }
+            A_only_torque += M_roll_s;
+            B_only_torque -= M_roll_s;
         }
 
         // l³→l² 修复（260914）：力臂伪力法。引擎力矩汇总用 s 系实际力臂 r_s，力分量给出
@@ -241,13 +267,19 @@ if (overlap_s > 0) {
         sup_tof += (1.0f / l - 1.0f) * force;
 
         // DEME 3.2：把伪力 sup_tof 换算成全局系直接力矩（见文件头 VERSION_261204）
+        // VERSION_261207：只对球一侧换算；网格/解析面的力臂是实际尺寸，力矩应为 r×F_S
+        // （AType/BType 为力核内的编译期常量）
         {
-            float3 armA = locCPA;  // locCPA/locCPB 为各自 owner 局部系下的接触点相对位置
-            float3 armB = locCPB;
-            applyOriQToVector3(armA, AOriQ);
-            applyOriQToVector3(armB, BOriQ);
-            A_only_torque += cross(armA, sup_tof);
-            B_only_torque += cross(armB, -sup_tof);
+            if constexpr (AType == deme::GEO_T_SPHERE) {
+                float3 armA = locCPA;  // locCPA/locCPB 为各自 owner 局部系下的接触点相对位置
+                applyOriQToVector3(armA, AOriQ);
+                A_only_torque += cross(armA, sup_tof);
+            }
+            if constexpr (BType == deme::GEO_T_SPHERE) {
+                float3 armB = locCPB;
+                applyOriQToVector3(armB, BOriQ);
+                B_only_torque += cross(armB, -sup_tof);
+            }
         }
 
         // ========================================================================

@@ -1,25 +1,48 @@
-"""Offline expectations + differential checks for SUPtest_SingleContact CSV (v2, 2026-12-05).
+"""Offline expectations + differential checks for SUPtest_SingleContact CSV (v3, 2026-12-07).
 
 Usage: python sup_singlecontact_check.py file.csv --model old|new
 
   old = ForceModelSUP.cu @ b353412b (sha12 5c8d1ecc74bf): f32 Cardano JKR, overlap capped at 0.1R,
         rolling as pseudo-force parallel to local omega_rel, |F| incl. damping in friction cap.
-  new = VERSION_261205: SJKR-F (Coetzee eq.48), no cap, Sn/kt on sqrt(R*d), cap mu|Fn+2Fpo|,
-        rolling = direct torque -mu_r r* |Fn+2Fpo| w_hat (global omega), M_S = l^2 M_O.
+  new = VERSION_261205 and later: SJKR-F (Coetzee eq.48), no cap, Sn/kt on sqrt(R*d), cap mu|Fn+2Fpo|,
+        rolling = direct torque -mu_r r* |Fn+2Fpo| e_hat (global omega), M_S = l^2 M_O.
+
+Model variant (v3): the harness writes the effective model text to <csv>.model.cu. Its sha12 is looked up
+in KNOWN_MODELS (sha12 -> version, rolling mode); the rolling-torque expectations use ONLY that mode, and
+the parsed "constexpr int SUP_ROLL_MODE = N;" must agree with the table. Rolling modes (VERSION_261207):
+  A: e_hat = w_rel/|w_rel|                       (261205; Hu 2024 eq.21 literal; contains torsion)
+  B: e_hat = w_rel/|w_rel| minus its n-part     (LIGGGHTS cdt, torsionTorque off; default)
+  C: e_hat = w_roll/max(|w_roll,O|, 1e-3)       (upstream DEME 3.2 contactResistanceTorque, no Cspin)
+They coincide when w_rel is perpendicular to n (E4 rows); E6/E7 rows have theta = 0 / 45 deg and
+discriminate them (the set of modes matching the GPU must be exactly the declared one).
 
 All laws are evaluated in the original (O) system and mapped to S by F_S = l^2 F_O, which for the
 normal law equals the native law with gamma -> l*gamma at the S geometry.
 Geometry (overlap, lever arms) is taken from the reported positions, not from the nominal dfrac.
 Every check is tagged:  [REG] must hold for both models (harness/regression),
-                        [NEW] physics target of VERSION_261205 (expected FAIL on old),
+                        [NEW] physics target of VERSION_261205 / 261207 (expected FAIL on older code),
                         [OLD] reproduces a known old-code defect (expected PASS on old only),
                         [INFO] printed only (l_pair rule is pending).
 """
 import argparse
 import csv
+import hashlib
 import math
+import os
+import re
 
 import numpy as np
+
+# sha12 of the effective model text -> (version, rolling mode). A/C entries are the 261207 file with only the
+# SUP_ROLL_MODE digit rewritten by the harness (roll_mode argument).
+KNOWN_MODELS = {
+    "6aafa268e7db": (261205, "A"),
+    "1ae4535a758a": (261207, "B"),  # = repository file (SUP_ROLL_MODE = 1)
+    "31b6f18d3c20": (261207, "A"),
+    "92b02c3f5626": (261207, "C"),
+}
+MODES = ("A", "B", "C")
+OMEGA_REG = 1e-3  # mode C regularisation threshold, rad/s in the O system
 
 E, NU, RHO, COR, DT = 1e7, 0.3, 1000.0, 0.5, 1e-7
 ES = E / (2 * (1 - NU * NU))
@@ -79,6 +102,40 @@ def v3(row, p):
     return np.array([float(row[p + "x"]), float(row[p + "y"]), float(row[p + "z"])])
 
 
+def kind(row):
+    return int(row.get("kind", "0") or 0)
+
+
+def roll_pred(mode, crr, Rs, l, FN, w_rel_S, n):
+    """Direct rolling couple on the body whose relative angular velocity is w_rel_S (S units, global).
+    Returns (M_S, |M| scale). Mirrors ForceModelSUP VERSION_261207 (mode A == VERSION_261205)."""
+    Mmag = crr * Rs / l * FN
+    w = np.asarray(w_rel_S, float) * l  # omega_O = l * omega_S
+    n = np.asarray(n, float) / np.linalg.norm(n)
+    if mode == "C":
+        wr = w - np.dot(w, n) * n
+        return -Mmag * wr / max(np.linalg.norm(wr), OMEGA_REG), Mmag
+    wn = np.linalg.norm(w)
+    if wn < 1e-30:
+        return np.zeros(3), Mmag
+    e = w / wn
+    if mode == "B":
+        e = e - np.dot(e, n) * n
+    return -Mmag * e, Mmag
+
+
+def detect_variant(csv_path):
+    """(sha12, mode parsed from text, KNOWN_MODELS entry or None) of <csv>.model.cu; Nones if absent."""
+    mpath = csv_path + ".model.cu"
+    if not os.path.exists(mpath):
+        return None, None, None
+    text = open(mpath, "rb").read()
+    sha12 = hashlib.sha256(text).hexdigest()[:12]
+    m = re.findall(rb"constexpr int SUP_ROLL_MODE = (\d);", text)
+    parsed = MODES[int(m[0])] if len(m) == 1 and int(m[0]) < 3 else ("A" if not m else "?")
+    return sha12, parsed, KNOWN_MODELS.get(sha12)
+
+
 class Ctx:
     def __init__(self, path, model):
         self.rows = {r["name"]: r for r in csv.DictReader(open(path))}
@@ -89,11 +146,21 @@ class Ctx:
     def geo(self, n):
         r = self.rows[n]
         R0, R1 = float(r["R0"]), float(r["R1"])
+        if kind(r) in (1, 2):  # sphere (always A) against plane / mesh: R* = R0, overlap from the harness
+            return dict(R0=R0, R1=float("inf"), Rs=R0, d=float(r["dgeo"]), g=float(r["gamma"]), l=float(r["l0"]),
+                        mu=float(r["mu"]), crr=float(r["crr"]), vt=float(r["vt1"]), row=r)
         dist = np.linalg.norm(v3(r, "P1") - v3(r, "P0"))
         d = R0 + R1 - dist
         l = float(r["l0"]) if int(r["aOwner"]) == int(r["id0"]) else float(r["l1"])  # code uses A-side l
         return dict(R0=R0, R1=R1, Rs=R0 * R1 / (R0 + R1), d=d, g=float(r["gamma"]), l=l,
                     mu=float(r["mu"]), crr=float(r["crr"]), vt=float(r["vt1"]), row=r)
+
+    def wall_normal(self, n):
+        """Reported contact normal, oriented from the wall towards the sphere centre."""
+        r = self.rows[n]
+        nn = v3(r, "N")
+        nn = nn / np.linalg.norm(nn)
+        return nn if np.dot(nn, v3(r, "P0") - v3(r, "CP")) > 0 else -nn
 
     # ---------- model normal force in S units (repulsive > 0) ----------
     def fn_model(self, G):
@@ -130,24 +197,145 @@ class Ctx:
         self.check(tag, label, rel <= tol, f": {a:+.6e} vs {b:+.6e} (rel {rel:.2e})")
 
 
+def nrm(v):
+    return float(np.linalg.norm(v))
+
+
+def e6_to_e9(C, mode):
+    rows = C.rows
+    TOL = 2e-2  # relative to the rolling-torque scale mu_r r* F_N / l (S units)
+
+    print(f"\n== E6: rolling couple with omega not perpendicular to n = +x (mode {mode}) ==")
+    match = {m: True for m in MODES}
+    n_e6 = 0
+    for n in [k for k in ("R_tor", "R_45", "R_45_l2", "R_45_swap", "R_tiny") if k in rows]:
+        n_e6 += 1
+        G = C.geo(n)
+        r, l = G["row"], G["l"]
+        FN = abs(C.gpu_fn(n) + 2 * C.fpo_S(G))
+        W0, nn = v3(r, "W0"), C.nvec(n)
+        T0, T1 = v3(r, "T0"), v3(r, "T1")
+        preds = {m: roll_pred(m, G["crr"], G["Rs"], l, FN, W0, nn) for m in MODES}
+        Mmag = preds["A"][1]
+        errs = {m: nrm(T0 - preds[m][0]) / Mmag for m in MODES}
+        for m in MODES:
+            match[m] &= errs[m] < TOL
+        th = math.degrees(math.acos(min(1.0, abs(np.dot(W0, nn)) / nrm(W0))))
+        print(f"  {n}: theta={th:.1f} deg  |M|max={Mmag:.4e}  T0={T0}\n"
+              + "".join(f"     pred {m}={preds[m][0]}  err={errs[m]:.2e}\n" for m in MODES), end="")
+        C.check("REG", f"E6 {n} T0 == mode-{mode} prediction", errs[mode] < TOL, f"(rel {errs[mode]:.2e})")
+        C.check("REG", f"E6 {n} T1 == -T0", nrm(T1 + T0) <= TOL * Mmag, f"(|T1+T0|/|M| {nrm(T1 + T0) / Mmag:.2e})")
+        if mode in ("B", "C"):
+            C.check("NEW", f"E6 {n} |T0.n| ~ 0 (no torsion part)", abs(np.dot(T0, nn)) <= 1e-3 * Mmag,
+                    f"(T0.n/|M| {np.dot(T0, nn) / Mmag:+.2e})")
+    if n_e6:
+        matched = [m for m in MODES if match[m]]
+        C.check("REG", f"E6 the GPU matches exactly mode {mode} (A/B/C discriminated)", matched == [mode],
+                f"(matching modes {matched})")
+
+    print(f"\n== E7: sphere-wall (kind 1 plane n = +-z, kind 2 mesh n = -x; sphere is A) ==")
+    for n in [k for k in rows if kind(rows[k]) in (1, 2)]:
+        G = C.geo(n)
+        r, l = G["row"], G["l"]
+        nw = C.wall_normal(n)  # wall -> sphere
+        F0, F1, T0, T1 = v3(r, "F0"), v3(r, "F1"), v3(r, "T0"), v3(r, "T1")
+        TA, TB, CP, P0, P1, W0 = v3(r, "TA"), v3(r, "TB"), v3(r, "CP"), v3(r, "P0"), v3(r, "P1"), v3(r, "W0")
+        C.check("REG", f"E7 {n} sphere is contact side A", int(r["aOwner"]) == int(r["id0"]))
+        Fn = float(np.dot(F0, nw))
+        print(f"  {n}: n={nw} d/R={G['d'] / G['R0']:.5f} Fn={Fn:+.6e} Ft={nrm(F0 - Fn * nw):.4e} "
+              f"CP-P0={CP - P0} CP-P1={CP - P1}")
+        C.cmp("REG", f"E7 {n} Fn == {C.model}-model law (R* = R_sphere)", Fn, C.fn_model(G), scale=C.fpo_S(G))
+        FN = abs(Fn + 2 * C.fpo_S(G))
+        M, Mmag = roll_pred(mode, G["crr"], G["Rs"], l, FN, W0, nw)
+        arm0 = np.cross(CP - P0, F0)
+        TA_pred = (1 / l - 1) * arm0 + M  # sphere side keeps the l^3 -> l^2 lever-arm correction
+        print(f"     W0={W0} M({mode})={M} |M|max={Mmag:.4e}\n     TA={TA} pred={TA_pred}\n     TB={TB} pred={-M}")
+        C.check("REG", f"E7 {n} sphere TA == (1/l-1)(CP-P0)xF0 + M_{mode}",
+                nrm(TA - TA_pred) <= TOL * Mmag + 1e-3 * nrm((1 / l - 1) * arm0),
+                f"(|dTA|/|M| {nrm(TA - TA_pred) / Mmag:.2e})")
+        C.check("REG", f"E7 {n} sphere T0 == (CP-P0)xF0 + TA (reduction)",
+                nrm(T0 - arm0 - TA) <= 1e-3 * (nrm(arm0) + nrm(TA)) + 1e-12)
+        C.check("NEW", f"E7 {n} wall TB == -M_{mode} (no lever-arm correction on the wall side)",
+                nrm(TB + M) <= TOL * Mmag, f"(|TB+M|/|M| {nrm(TB + M) / Mmag:.2e})")
+        tbn = float(np.dot(TB, nw))
+        if mode in ("B", "C"):
+            C.check("NEW", f"E7 {n} |TB.n| ~ 0 (no torsion part on the wall)", abs(tbn) <= 1e-3 * Mmag,
+                    f"(TB.n/|M| {tbn / Mmag:+.2e})")
+        else:
+            C.check("INFO", f"E7 {n} TB.n/|M| = {tbn / Mmag:+.3f} (mode A keeps the torsion part)", True)
+        arm1 = np.cross(CP - P1, F1)
+        T1_pred = arm1 - M
+        C.check("NEW", f"E7 {n} wall owner torque T1 == (CP-P1)xF1 - M (full lever arm)",
+                nrm(T1 - T1_pred) <= TOL * Mmag + 1e-3 * nrm(arm1),
+                f": T1={T1} pred={T1_pred} 261205-pred={arm1 / l - M}")
+        C.check("REG", f"E7 {n} wall T1 == (CP-P1)xF1 + TB (reduction)",
+                nrm(T1 - arm1 - TB) <= 1e-3 * (nrm(arm1) + nrm(TB)) + 1e-12)
+
+    print("\n== E8: free head-on collision (gamma = mu = Crr = 0): restitution invariant to l ==")
+    cors = {}
+    for n in [k for k in rows if kind(rows[k]) == 3]:
+        r = rows[n]
+        V0b, V1b, V0a, V1a = (float(r[k]) for k in ("V0b", "V1b", "V0a", "V1a"))
+        vin = float(r["vin"])
+        e = -(V1a - V0a) / (V1b - V0b)
+        cors[n] = e
+        print(f"  {n}: l={r['l0']} v_before=({V0b:+.6f},{V1b:+.6f}) v_after=({V0a:+.6f},{V1a:+.6f}) "
+              f"e={e:.5f} gap_after={-float(r['dgeo']):.3e} m")
+        C.check("REG", f"E8 {n} approach speed before impact == vin", abs((V0b - V1b) - vin) <= 1e-3 * vin)
+        C.check("REG", f"E8 {n} separated after phase 2", float(r["dgeo"]) < 0, f"(dgeo {float(r['dgeo']):.3e})")
+        C.check("REG", f"E8 {n} momentum conserved", abs((V0a + V1a) - (V0b + V1b)) <= 1e-4 * vin)
+        C.check("INFO", f"E8 {n} e = {e:.4f} (material CoR {COR})", True)
+    if "C_l1" in cors:
+        for n in cors:
+            if n != "C_l1":
+                C.cmp("REG", f"E8 e({n}) == e(C_l1)", cors[n], cors["C_l1"], tol=1e-2)
+
+    print("\n== E9: tangential history clock delta_time (stored in S units) ==")
+    if all(k in rows for k in ("T_l1", "T_l2")) and "dtime" in rows["T_l1"]:
+        d1, d2 = float(rows["T_l1"]["dtime"]), float(rows["T_l2"]["dtime"])
+        dt, steps = float(rows["T_l1"]["dt"]), int(rows["T_l1"]["steps"])
+        print(f"  dtime: T_l1={d1:.6e} ({d1 / dt:.2f} dt)  T_l2={d2:.6e} ({d2 / dt:.2f} dt)  phase-1 steps={steps}")
+        C.cmp("NEW", "E9 dtime(T_l2) == dtime(T_l1) (S clock advances by dt per step for every l)", d2, d1, tol=1e-3)
+        C.check("INFO", f"E9 dtime(T_l1) = {d1 / dt:.2f} dt over {steps} steps", True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
     ap.add_argument("--model", choices=["old", "new"], required=True)
+    ap.add_argument("--roll-mode", choices=MODES, default=None,
+                    help="expected rolling mode; required to match the detected variant if given")
     args = ap.parse_args()
     C = Ctx(args.csv, args.model)
     rows = C.rows
     has = lambda *ns: all(n in rows for n in ns)
 
     print(f"== model={args.model}  file={args.csv}  ({len(rows)} rows) ==")
+    sha12, parsed, entry = detect_variant(args.csv)
+    mode = None
+    if args.model == "new":
+        if sha12 is None:
+            mode = args.roll_mode or "A"
+            C.check("INFO", f"no {args.csv}.model.cu next to the CSV: rolling mode assumed {mode}", True)
+        else:
+            print(f"== effective model sha12={sha12}  parsed SUP_ROLL_MODE -> {parsed}  KNOWN_MODELS -> {entry}")
+            C.check("REG", "effective model sha12 is listed in KNOWN_MODELS", entry is not None, f"(sha12 {sha12})")
+            mode = entry[1] if entry else parsed
+            C.check("REG", "parsed SUP_ROLL_MODE agrees with KNOWN_MODELS", entry is None or entry[1] == parsed,
+                    f"(parsed {parsed}, table {entry})")
+            if args.roll_mode:
+                C.check("REG", "--roll-mode agrees with the detected variant", args.roll_mode == mode,
+                        f"(--roll-mode {args.roll_mode}, detected {mode})")
+    print(f"== rolling mode used for expectations: {mode}")
     for n, r in rows.items():
         F0, T0, T1 = v3(r, "F0"), v3(r, "T0"), v3(r, "T1")
         print(f"{n:18s} nm={r['ncnt']} A={r['aOwner']:>2s} id0={r['id0']:>2s} "
               f"F0=({F0[0]:+.5e},{F0[1]:+.4e},{F0[2]:+.1e}) T0=({T0[0]:+.3e},{T0[1]:+.3e},{T0[2]:+.4e}) "
               f"T1=({T1[0]:+.3e},{T1[1]:+.3e},{T1[2]:+.4e})")
-    C.check("REG", "every pair reports exactly one contact",
-            all(int(r["ncnt"]) == 1 for r in rows.values()),
-            str([n for n, r in rows.items() if int(r["ncnt"]) != 1]))
+    # free-collision rows (kind 3) are still 1 um apart when contacts are sampled
+    C.check("REG", "every prescribed case reports exactly one contact",
+            all(int(r["ncnt"]) == 1 for r in rows.values() if kind(r) != 3),
+            str([n for n, r in rows.items() if kind(r) != 3 and int(r["ncnt"]) != 1]))
     C.check("REG", "action = reaction (F0 + F1 = 0)",
             all(np.linalg.norm(v3(r, "F0") + v3(r, "F1")) <= 1e-6 * np.linalg.norm(v3(r, "F0")) + 1e-12
                 for r in rows.values()))
@@ -227,7 +415,9 @@ def main():
         WL = v3(r, "WL0") if "WL0x" in r else W0
         T0, T1, TA = v3(r, "T0"), v3(r, "T1"), v3(r, "TA")
         FN_new = abs(Fn + 2 * C.fpo_S(G))
-        exp_new = -G["crr"] * G["Rs"] / l * FN_new * W0 / np.linalg.norm(W0)
+        exp_new = -G["crr"] * G["Rs"] / l * FN_new * W0 / np.linalg.norm(W0)  # mode A; = B = C here (w _|_ n)
+        if mode is not None:
+            exp_new = roll_pred(mode, G["crr"], G["Rs"], l, FN_new, W0, C.nvec(n))[0]
         # old: pseudo force sup_tof = -Crr |F_S|/l * w_hat(local, used as global); torque = arm x sup_tof
         arm = v3(r, "CP") - (v3(r, "P0") + np.array([0, float(r["CPy"]) - float(r["P0y"]) - 0, 0]) * 0)
         arm = np.array([float(r["CPx"]) - float(r["P0x"]), 0.0, float(r["CPz"]) - float(r["P0z"])])
@@ -242,6 +432,9 @@ def main():
         if args.model == "new":
             C.check("NEW", f"E4 {n} T1 == -T0 (equal & opposite couple)",
                     np.linalg.norm(T1 + T0) < 2e-2 * np.linalg.norm(T0), f"T1={T1}")
+
+    if args.model == "new":
+        e6_to_e9(C, mode)
 
     print("\n== E5 [INFO]: mixed l (coarse R=1mm l=2, fine R=0.5mm l=1), A/B order swapped ==")
     if has("X_coarseFirst", "X_fineFirst"):

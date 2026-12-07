@@ -23,7 +23,7 @@ L2_WORK_RECORD_AND_LOSS_INVENTORY_20260916.md）：
   * 看门狗：输出帧数停滞 --stall-minutes 判死锁，击杀并标记 failed(stall)
   * 前置校验：ForceModelSUP.cu 哈希必须是预期版本，否则拒绝开跑
     （genesis/DEME 2.1：l² 修复版 8bd3068c99d8；sup3/DEME 3.2：直接力矩接口移植版 5c8d1ecc74bf，
-     其后按论文修正为 SJKR-F/去截断/CDT 直接力矩的 VERSION_261205 6aafa268e7db）
+     其后按论文修正为 VERSION_261205 6aafa268e7db，现为 VERSION_261207：滚阻 B 1ae4535a758a，对照 C 92b02c3f5626）
   * 硬编码路径修正：Part2 源内 /home/huyuze/DEM-Engine 一律补丁为本仓库绝对路径
 
 用法（目标机，非本机）：
@@ -54,9 +54,14 @@ LOGDIR = REPO / "mixer_logs" / "f2"
 
 # ForceModelSUP.cu 预期版本。genesis（DEME 2.1）为 l² 修复版 "8bd3068c99d8"（36dcf8b 后）；
 # sup3（DEME 3.2）先为同一物理模型改用 A/B_only_torque 接口的移植版 "5c8d1ecc74bf"，
-# 2026-12-05 起为 VERSION_261205（SJKR-F、去 0.1R 截断、D4/D5、CDT 滚阻直接力矩）。
-# 改动力模型后须同步更新此值。
-EXPECTED_MODEL_SHA12 = "6aafa268e7db"
+# 2026-12-05 为 VERSION_261205（SJKR-F、去 0.1R 截断、D4/D5、CDT 滚阻直接力矩）"6aafa268e7db"，已停用。
+# 2026-12-07 起为 VERSION_261207（滚阻去扭转分量、壁侧不做力臂修正、delta_time 按 O 系计时）。
+# 仓库默认 SUP_ROLL_MODE = 1（B）；把该常量改为 2 得到对照用 C。A（=261205 字面写法）不放行。
+# 改动力模型后须同步更新此表；manifest 的 model_sha256 列记录实际所用变体。
+EXPECTED_MODEL_SHA12 = {
+    "1ae4535a758a": "VERSION_261207 roll B (default)",
+    "92b02c3f5626": "VERSION_261207 roll C (comparison)",
+}
 
 # 三类型注册表：源文件、输入目录/文件前缀、Part1 输出目录 glob、Part1 输出文件前缀
 TYPES = {
@@ -363,8 +368,8 @@ def main():
 
     # 前置校验：力模型必须是 l² 修复版
     model_sha = sha12(REPO / "src" / "kernel" / "DEMUserScripts" / "ForceModelSUP.cu")
-    if model_sha != EXPECTED_MODEL_SHA12 and not args.skip_model_check:
-        sys.exit(f"中止：ForceModelSUP.cu sha12={model_sha}，预期 {EXPECTED_MODEL_SHA12}"
+    if model_sha not in EXPECTED_MODEL_SHA12 and not args.skip_model_check:
+        sys.exit(f"中止：ForceModelSUP.cu sha12={model_sha}，预期之一 {EXPECTED_MODEL_SHA12}"
                  f"（sup3 移植版，见 EXPECTED_MODEL_SHA12 注释）。如确要继续用 --skip-model-check")
 
     # 构建树就绪
