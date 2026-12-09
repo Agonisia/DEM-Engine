@@ -17,24 +17,36 @@
 
 #include <cstdio>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
+
+#include "SUPdemoCli.hpp"
 
 using namespace deme;
 using namespace std::filesystem;
 
-int main() {
+int main(int argc, char** argv) {
+    // 命令行（全部可选；不带参数时与原版行为一致）：
+    //   --l --cohesion --seed --out --model --roll --lpair --t-end --dt --count
+    supcli::Cli cli(argc, argv, "SUPdemo_Repose",
+                    {"l", "cohesion", "seed", "out", "model", "roll", "lpair", "t-end", "dt", "count"});
+    supcli::RunMeta meta(cli);
+
     // =========================================================================
     // 1. 仿真设置
     // =========================================================================
     
     // 全局参数
-    const float my_scale_factor = 2.0f;                      // SUP缩放因子（2）
+    const float my_scale_factor = cli.f("l", 2.0f);          // SUP缩放因子（默认 2）
+    const float particle_cohesion = cli.f("cohesion", 0.08f);  // 颗粒/墙粘聚力（默认 0.08）
     const unsigned int FAMILY_PUSHER = 1;
     const unsigned int FAMILY_PARTICLES = 2;
     // 定义时间步长
-    const float step_size = 5e-7; 
+    const float step_size = cli.f("dt", 5e-7f);
     // 定义每帧仿真时间
     const float time_per_frame = 5e-3;
+    // --t-end = 模拟总时长（默认 30 帧 × 5e-3 s）
+    const int num_frames = (int)std::lround(cli.d("t-end", 30 * 5e-3) / time_per_frame);
     // 创建求解器实例
     DEMSolver DEMSim;
     
@@ -49,7 +61,7 @@ int main() {
     DEMSim.SetErrorOutAvgContacts(1000);
     
     // 设置随机种子
-    srand(52);
+    srand((unsigned)cli.i("seed", 52));
 
     // =========================================================================
     // 2. 材料属性
@@ -62,7 +74,7 @@ int main() {
         {"CoR", 0.5},       // 恢复系数
         {"mu", 0.5},          // 滑动摩擦系数
         {"Crr", 0.03},      // 滚动摩擦系数
-        {"Cohesion", 0.08},       // 粘聚力
+        {"Cohesion", particle_cohesion},       // 粘聚力
         {"scale_factor_l", my_scale_factor}  // SUP ℓ: per-material (see ForceModelSUP.cu; walls follow the BulkDensity convention)
     });
 
@@ -73,7 +85,7 @@ int main() {
         {"CoR", 0.5},        
         {"mu", 0.5},
         {"Crr", 0.03},
-        {"Cohesion", 0.08},
+        {"Cohesion", particle_cohesion},
         {"scale_factor_l", my_scale_factor}
     });
 
@@ -91,7 +103,7 @@ int main() {
     DEMSim.SetMaterialPropertyPair("CoR", mat_type_walls, mat_type_particles, 0.5); 
     DEMSim.SetMaterialPropertyPair("mu", mat_type_walls, mat_type_particles, 0.5);
     DEMSim.SetMaterialPropertyPair("Crr", mat_type_walls, mat_type_particles, 0.03);
-    DEMSim.SetMaterialPropertyPair("Cohesion", mat_type_walls, mat_type_particles, 0.08);
+    DEMSim.SetMaterialPropertyPair("Cohesion", mat_type_walls, mat_type_particles, particle_cohesion);
 
     // 设置材料相互作用属性 - 平滑圆筒
     DEMSim.SetMaterialPropertyPair("CoR", mat_type_smooth, mat_type_particles, 0.1);
@@ -106,7 +118,8 @@ int main() {
     DEMSim.SetMaterialPropertyPair("Cohesion", mat_type_smooth, mat_type_walls, 0.0);
  
     // 加载SUP接触力模型
-    auto model_SUP = DEMSim.ReadContactForceModel("ForceModelSUP.cu");
+    supcli::ModelInfo model_info;
+    auto model_SUP = supcli::load_sup_model(DEMSim, cli, model_info);  // 无 --model/--roll/--lpair 时即 ReadContactForceModel("ForceModelSUP.cu")
     model_SUP->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cohesion", "scale_factor_l"});
     model_SUP->SetMustPairwiseMatProp({"CoR", "mu", "Crr", "Cohesion"});
     model_SUP->SetPerContactWildcards({"delta_time", "delta_tan_x", "delta_tan_y", "delta_tan_z"});
@@ -228,7 +241,7 @@ int main() {
     ControlMode control_mode = ControlMode::BY_COUNT;  // 可改为 ControlMode::BY_MASS
     
     // 控制参数
-    int target_particle_count = 32000;      // 目标粒子数量（用于 BY_COUNT 模式）
+    int target_particle_count = cli.i("count", 32000);      // 目标粒子数量（用于 BY_COUNT 模式）
     float target_total_mass = 0.001f;       // 目标总质量，单位：kg（用于 BY_MASS 模式）
     
     // 根据控制模式计算最大粒子数
@@ -413,19 +426,27 @@ int main() {
     // 7. SIMULATION INITIALIZATION 
     // =========================================================================
     
-    // Initialize the simulation system
-    DEMSim.Initialize();
-    
-    // SUP scale factor is the material property scale_factor_l (no per-contact wildcard since VERSION_261205)
-
     // =========================================================================
-    // 8. OUTPUT SETUP 
+    // 8. OUTPUT SETUP（移到 Initialize 之前，便于 JIT 失败时也留下 run_meta.json）
     // =========================================================================
     
-    // Create output directory
+    // Create output directory（默认 cwd/SUP_Repose_Factor_2_part1，不清空；--out 见 supcli::prepare_out_dir）
     path out_dir = current_path();
     out_dir += "/SUP_Repose_Factor_2_part1";
-    create_directory(out_dir);
+    out_dir = cli.s("out", out_dir.string());
+    supcli::prepare_out_dir(out_dir, cli.has("out"), false);
+    meta.set_out_dir(out_dir);
+    meta.set_model(model_info);
+    meta.put_num("n_particles_prepared", total_generated);
+    meta.put_num("particle_radius", particle_radius);
+    meta.put_num("num_frames", num_frames);
+    meta.put_num("time_per_frame", time_per_frame);
+    meta.write("running");
+
+    // Initialize the simulation system
+    DEMSim.Initialize();
+
+    // SUP scale factor is the material property scale_factor_l (no per-contact wildcard since VERSION_261205)
     
     // =========================================================================
     // 9. 仿真执行
@@ -442,7 +463,7 @@ int main() {
     std::cout << "Mesh文件已输出: " << meshfile << std::endl;
     
     // 主仿真循环
-    for (int frame = 0; frame < 30; frame++) {
+    for (int frame = 0; frame < num_frames; frame++) {
         // 在前90帧分批插入粒子
         if (frame % frames_between_batches == 0 && current_batch < num_batches) {
             std::cout << "\n=== 第 " << frame << " 帧：插入批次 " << current_batch + 1 << " ===" << std::endl;
@@ -503,6 +524,10 @@ int main() {
     std::chrono::high_resolution_clock::time_point end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> time_sec = std::chrono::duration_cast<std::chrono::duration<double>>(end - start);
     std::cout << "\n仿真完成, 耗时: " << time_sec.count() << " 秒" << std::endl;
+    meta.put_num("sim_wall_s", time_sec.count());
+    meta.put_num("n_clumps_final", (double)DEMSim.GetNumClumps());
+    meta.put_num("sim_time_final", DEMSim.GetSimTime());
+    meta.write("done");
     
     DEMSim.ShowTimingStats();
     

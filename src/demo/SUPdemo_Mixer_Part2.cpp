@@ -21,22 +21,39 @@
 #include <map>
 #include <algorithm>
 #include <iomanip>
+#include <cmath>
+
+#include "SUPdemoCli.hpp"
 
 using namespace deme;
 using namespace std::filesystem;
 
-int main() {
+// 内置默认值。sta_mixer_f2_batch.py 按正则改写 "const float my_scale_factor = X.f;" 与
+// "const float particle_cohesion = X.f;" 的字面量（各须恰好命中 1 处）；命令行 --l / --cohesion 可在运行时覆盖。
+namespace sup_defaults {
+const float my_scale_factor = 4.0f;                    // SUP缩放因子
+const float particle_cohesion = 0.15f;                  // 颗粒间粘聚力
+}  // namespace sup_defaults
+
+int main(int argc, char** argv) {
+    // 命令行（全部可选；不带参数时与原版行为一致）：
+    //   --l --cohesion --in --out --model --roll --lpair --t-end --dt --seed
+    //   （--seed 仅记录；本程序不使用随机数）
+    supcli::Cli cli(argc, argv, "SUPdemo_Mixer_Part2",
+                    {"l", "cohesion", "in", "out", "model", "roll", "lpair", "t-end", "dt", "seed"});
+    supcli::RunMeta meta(cli);
+    cli.i("seed", 0);
     // =========================================================================
     // 1. 仿真设置与SUP模型参数
     // =========================================================================
     
     // === SUP模型核心参数（与Part1保持一致） ===
-    const float my_scale_factor = 4.0f;                    // SUP缩放因子
+    const float my_scale_factor = cli.f("l", sup_defaults::my_scale_factor);  // SUP缩放因子
     const float scale_force_index = 2.0f;                  // 力的缩放指数
     const int base_particle_count = 1600000;               // 基准粒子数量
     const float base_particle_diameter = 0.0005f;          // 基准粒子直径：0.5mm
     const float particle_density = 1000.0f;                // 颗粒密度：1000 kg/m³
-    const float particle_cohesion = 0.15f;                  // 颗粒间粘聚力
+    const float particle_cohesion = cli.f("cohesion", sup_defaults::particle_cohesion);  // 颗粒间粘聚力
     
     // === 根据缩放因子自动计算的参数 ===
     const float particle_diameter = base_particle_diameter * my_scale_factor;
@@ -47,12 +64,12 @@ int main() {
     // === 搅拌器参数 ===
     const float mixer_speed_rpm = 300.0f;                 // 搅拌器转速：300 RPM
     const float mixer_angular_velocity = mixer_speed_rpm * 2.0f * 3.14159265359f / 60.0f; // rad/s
-    const float simulation_time = 3.0f;                   // 仿真时间：3秒
+    const float simulation_time = cli.f("t-end", 3.0f);   // 仿真时间：3秒
     
     // === 时间参数 ===
-    const float step_size = (my_scale_factor == 1.0f) ? 5e-7f : 
+    const float step_size = cli.f("dt", (my_scale_factor == 1.0f) ? 5e-7f :
                             (my_scale_factor == 2.0f) ? 1e-6f : 
-                            2e-6f;                        // 时间步长
+                            2e-6f);                       // 时间步长
     const float time_per_frame = 
         (my_scale_factor == 1.0f) ? 5e-3f : 1e-3f;        // 每帧仿真时间
     
@@ -68,6 +85,9 @@ int main() {
     const std::string input_dir = "/home/huyuze/DEM-Engine/DEM-Data/normal/";
     int scale_int = static_cast<int>(my_scale_factor);
     const std::string input_file = "SUPMixer_f" + std::to_string(scale_int) + "se000.csv"; // 根据实际文件名调整
+    const std::string input_path = cli.s("in", input_dir + input_file);  // --in 覆盖整个输入文件路径
+    if (!std::filesystem::exists(input_path))
+        supcli::die("input clump CSV not found: " + input_path);
 
     // 输出SUP模型信息
     std::cout << "\n========== SUPdemo_Mixer_Part2  ==========" << std::endl;
@@ -75,7 +95,7 @@ int main() {
     std::cout << "粒子直径: " << particle_diameter * 1000 << " mm" << std::endl;
     std::cout << "搅拌器转速: " << mixer_speed_rpm << " RPM" << std::endl;
     std::cout << "仿真时间: " << simulation_time << " 秒" << std::endl;
-    std::cout << "输入文件: " << input_dir + input_file << std::endl;
+    std::cout << "输入文件: " << input_path << std::endl;
     std::cout << "===================================================================\n" << std::endl;
 
     // 创建求解器实例
@@ -123,7 +143,8 @@ int main() {
     DEMSim.SetMaterialPropertyPair("Cohesion", mat_type_mixer, mat_type_particles, 0.0);
 
     // 加载SUP接触力模型
-    auto model_SUP = DEMSim.ReadContactForceModel("ForceModelSUP.cu");
+    supcli::ModelInfo model_info;
+    auto model_SUP = supcli::load_sup_model(DEMSim, cli, model_info);  // 无 --model/--roll/--lpair 时即 ReadContactForceModel("ForceModelSUP.cu")
     model_SUP->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cohesion", "scale_factor_l"});
     model_SUP->SetMustPairwiseMatProp({"CoR", "mu", "Crr", "Cohesion"});
     model_SUP->SetPerContactWildcards({"delta_time", "delta_tan_x", "delta_tan_y", "delta_tan_z"});
@@ -161,8 +182,8 @@ int main() {
     std::cout << "\n=== 读取粒子配置 ===" << std::endl;
     
     // 读取粒子位置和方向
-    auto particle_xyz = DEMSim.ReadClumpXyzFromCsv(input_dir + input_file);
-    auto particle_quat = DEMSim.ReadClumpQuatFromCsv(input_dir + input_file);
+    auto particle_xyz = DEMSim.ReadClumpXyzFromCsv(input_path);
+    auto particle_quat = DEMSim.ReadClumpQuatFromCsv(input_path);
     
     // 准备加载粒子的向量
     std::vector<float3> in_xyz;
@@ -238,7 +259,18 @@ int main() {
         << "se" << std::setw(3) << std::setfill('0') << (int)(particle_cohesion * 100);
     std::string dir_name = oss.str();
     std::filesystem::path out_dir = std::filesystem::current_path() / dir_name;
-    create_directory(out_dir);
+    out_dir = cli.s("out", out_dir.string());
+    // 默认路径：不存在则创建、存在不清空（原行为）；--out：见 supcli::prepare_out_dir
+    supcli::prepare_out_dir(out_dir, cli.has("out"), false);
+    meta.set_out_dir(out_dir);
+    meta.set_model(model_info);
+    meta.put_str("input_path", input_path);
+    meta.put_str("input_sha256", supcli::sha256_hex(supcli::read_text(input_path)));
+    meta.put_num("n_particles", (double)in_xyz.size());
+    meta.put_num("particle_radius", particle_radius);
+    meta.put_num("step_size", step_size);
+    meta.put_num("time_per_frame", time_per_frame);
+    meta.write("running");
     
     // 创建Inspector对象
     auto KE_inspector = DEMSim.CreateInspector("clump_kinetic_energy");
@@ -372,6 +404,10 @@ int main() {
    
     std::cout << "\n=== 仿真完成 ===" << std::endl;
     std::cout << "总运行时间: " << time_sec.count() << " 秒" << std::endl;
+    meta.put_num("sim_wall_s", time_sec.count());
+    meta.put_num("frames_written", frame_count);
+    meta.put_num("sim_time_final", DEMSim.GetSimTime());
+    meta.write("done");
     std::cout << "输出目录: " << out_dir << std::endl;
     std::cout << "数据文件: kinetic_energy_history.csv" << std::endl;
     

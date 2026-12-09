@@ -16,29 +16,46 @@
 
 #include <cstdio>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
+
+#include "SUPdemoCli.hpp"
 
 using namespace deme;
 using namespace std::filesystem;
 
-int main() {
+// 内置默认值。批处理脚本按正则 "const float my_scale_factor = X.f;" 改写这里的字面量；
+// 命令行 --l / --cohesion 可在运行时覆盖，无需重新编译（见 SUPdemoCli.hpp）。
+namespace sup_defaults {
+const float my_scale_factor = 4.0f;                    // SUP缩放因子
+const float particle_cohesion = 0.0f;                  // 颗粒间粘聚力
+}  // namespace sup_defaults
+
+int main(int argc, char** argv) {
+    // 命令行（全部可选；不带参数时与原版行为一致）：
+    //   --l --cohesion --seed --out --model --roll --lpair --t-end --dt --base-count
+    supcli::Cli cli(argc, argv, "SUPdemo_BulkDensity",
+                    {"l", "cohesion", "seed", "out", "model", "roll", "lpair", "t-end", "dt", "base-count"});
+    supcli::RunMeta meta(cli);
+
     // =========================================================================
     // 1. 仿真设置
     // =========================================================================
     
     // === SUP模型核心参数（集中管理） ===
-    const float my_scale_factor = 4.0f;                    // SUP缩放因子
-    const int base_particle_count = 1600000;               // 基准粒子数量（缩放因子为1时）
+    const float my_scale_factor = cli.f("l", sup_defaults::my_scale_factor);   // SUP缩放因子
+    const int base_particle_count = cli.i("base-count", 1600000);              // 基准粒子数量（缩放因子为1时）
     const float base_particle_diameter = 0.0005f;          // 基准粒子直径：0.5mm
     const float particle_density = 1000.0f;                // 颗粒密度：1000 kg/m³
-    const float particle_cohesion = 0.0f;                  // 颗粒间粘聚力
+    const float particle_cohesion = cli.f("cohesion", sup_defaults::particle_cohesion);  // 颗粒间粘聚力
 
     // === 时间参数 ===
-    const float step_size = 1e-6f;                         // 时间步长
+    const float step_size = cli.f("dt", 1e-6f);            // 时间步长
     const float time_per_frame = 1e-2f;                    // 每帧仿真时间
     const int num_batches = 16;                            // 分批插入的批次数
     const int frames_between_batches = 5;                  // 每批次之间的帧数
-    const int frames_total = 150;
+    // --t-end = 最后一个输出帧的时刻（默认 150 帧 × 0.01 s）
+    const int frames_total = (int)std::lround(cli.d("t-end", 150 * 1e-2) / time_per_frame);
 
     // === 根据缩放因子自动计算的参数 ===
     const float particle_diameter = base_particle_diameter * my_scale_factor;
@@ -87,11 +104,12 @@ int main() {
     DEMSim.SetErrorOutAvgContacts(1000);
     
     // 设置随机种子
-    srand(52);
+    srand((unsigned)cli.i("seed", 52));
 
     // 创建输出目录
     path out_dir = "/home/peize/research/DEM-Engine/build";
     out_dir += "/BulkDensityOutput_factor2_coe005";  // 输出目录路径
+    out_dir = cli.s("out", out_dir.string());       // --out 覆盖
 
     // =========================================================================
     // 2. 材料属性
@@ -126,7 +144,8 @@ int main() {
     DEMSim.SetMaterialPropertyPair("Cohesion", mat_type_walls, mat_type_particles, 0);
 
     // 加载SUP接触力模型
-    auto model_SUP = DEMSim.ReadContactForceModel("ForceModelSUP.cu");
+    supcli::ModelInfo model_info;
+    auto model_SUP = supcli::load_sup_model(DEMSim, cli, model_info);  // 无 --model/--roll/--lpair 时即 ReadContactForceModel("ForceModelSUP.cu")
     model_SUP->SetMustHaveMatProp({"E", "nu", "CoR", "mu", "Crr", "Cohesion", "scale_factor_l"});
     model_SUP->SetMustPairwiseMatProp({"CoR", "mu", "Crr", "Cohesion"});
     model_SUP->SetPerContactWildcards({"delta_time", "delta_tan_x", "delta_tan_y", "delta_tan_z"});
@@ -386,25 +405,24 @@ int main() {
     // 7. SIMULATION INITIALIZATION 
     // =========================================================================
     
+    // =========================================================================
+    // 8. OUTPUT SETUP（移到 Initialize 之前，便于 JIT 失败时也留下 run_meta.json）
+    // =========================================================================
+    
+    // 默认路径：已存在则清空，否则创建；--out：见 supcli::prepare_out_dir
+    supcli::prepare_out_dir(out_dir, cli.has("out"), true);
+    std::cout << "Output directory: " << out_dir << std::endl;
+    meta.set_out_dir(out_dir);
+    meta.set_model(model_info);
+    meta.put_num("n_particles_target", actual_particle_count);
+    meta.put_num("n_particles_prepared", total_generated);
+    meta.put_num("particle_radius", particle_radius);
+    meta.put_num("frames_total", frames_total);
+    meta.put_num("time_per_frame", time_per_frame);
+    meta.write("running");
+
     // Initialize the simulation system
     DEMSim.Initialize();
-    
-    // =========================================================================
-    // 8. OUTPUT SETUP 
-    // =========================================================================
-    
-    // Check if directory exists and clear it, otherwise create it
-    if (exists(out_dir)) {
-        // Directory exists, remove all files inside
-        std::cout << "Output directory exists, clearing contents..." << std::endl;
-        for (const auto& entry : directory_iterator(out_dir)) {
-            remove_all(entry.path());
-        }
-    } else {
-        // Directory doesn't exist, create it
-        create_directory(out_dir);
-        std::cout << "Created output directory: " << out_dir << std::endl;
-    }
 
     // =========================================================================
     // 9. 仿真执行
@@ -469,11 +487,20 @@ int main() {
             size_t pos_factor = dir_name_str.find("factor");
             size_t pos_coe = dir_name_str.find("_coe");
 
-            // 正确提取factor部分（从"factor"后面到"_coe"之前）
-            std::string factor_part = dir_name_str.substr(pos_factor + 6, pos_coe - pos_factor - 6);
-
-            // 正确提取coe部分（从"_coe"后面到字符串结尾）
-            std::string coe_part = dir_name_str.substr(pos_coe + 4);
+            std::string factor_part, coe_part;
+            if (pos_factor != std::string::npos && pos_coe != std::string::npos && pos_coe > pos_factor) {
+                // 正确提取factor部分（从"factor"后面到"_coe"之前）
+                factor_part = dir_name_str.substr(pos_factor + 6, pos_coe - pos_factor - 6);
+                // 正确提取coe部分（从"_coe"后面到字符串结尾）
+                coe_part = dir_name_str.substr(pos_coe + 4);
+            } else {
+                // --out 目录名不含 factor/_coe 时，按实际参数命名
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%g", my_scale_factor);
+                factor_part = buf;
+                snprintf(buf, sizeof(buf), "%03d", (int)std::lround(particle_cohesion * 100));
+                coe_part = buf;
+            }
 
             sprintf(filename, "%s/bulkdensity_output_f%sc%s_%04d.csv", out_dir.c_str(), 
                     factor_part.c_str(), coe_part.c_str(), frame);
@@ -509,6 +536,10 @@ int main() {
     std::chrono::high_resolution_clock::time_point end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> time_sec = std::chrono::duration_cast<std::chrono::duration<double>>(end - start);
     std::cout << "\n仿真完成, 耗时: " << time_sec.count() << " 秒" << std::endl;
+    meta.put_num("sim_wall_s", time_sec.count());
+    meta.put_num("n_clumps_final", (double)DEMSim.GetNumClumps());
+    meta.put_num("sim_time_final", DEMSim.GetSimTime());
+    meta.write("done");
     
     DEMSim.ShowTimingStats();
     
